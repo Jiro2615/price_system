@@ -127,7 +127,10 @@ class CabinetRotationTests(unittest.TestCase):
         # that the second item does not fetch the Cabinet folder list again.
         from unittest.mock import patch
 
-        with patch("scripts.listing.cabinet_rotation.requests.get", side_effect=get):
+        with patch("scripts.listing.cabinet_rotation.requests.get", side_effect=get), patch(
+            "scripts.listing.cabinet_rotation.build_rakuten_auth_headers",
+            return_value={"Authorization": "test"},
+        ):
             first = resolver(self.root, store_code="rakuten_2", planned_image_count=4)
             second = resolver(self.root, store_code="rakuten_2", planned_image_count=4)
 

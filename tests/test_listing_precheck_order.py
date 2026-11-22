@@ -119,6 +119,29 @@ class OrderingTests(unittest.TestCase):
         self.assertEqual(self.persist.call_args.kwargs["source"], "company_brand_auto")
         self.evidence.assert_not_called();self.candidate.assert_not_called()
 
+    def test_category_opt_out_reaches_amazon_and_persists_to_send_artifact(self):
+        self.fixture.master.amazon_category_exclusions={10:'ファッション'}
+        keepa=replace(self.fixture.keepa,category_tree=[{'catId':10}])
+        request=replace(self.request,bypass_rules=('amazon_category_exclusion',))
+        block,_=self.keepa_precheck(keepa,request)
+        self.assertIsNone(block)
+        self.options['keepa_fetcher'].return_value=keepa
+        result=service.prepare_listing(request,**self.options)
+        self.assertEqual(result['listing_status'],'eligible',result['listing_reason'])
+        self.assertEqual(result['force_bypass_rules'],['amazon_category_exclusion'])
+        self.assertIn('amazon_category_exclusion',[r['rule'] for r in result['forced_bypass_checks']])
+        self.options['amazon_fetcher'].assert_called_once()
+        self.persist.assert_not_called()
+
+    def test_category_opt_out_keeps_adult_digital_and_identity_checks(self):
+        self.fixture.master.amazon_category_exclusions={10:'ファッション'}
+        keepa=replace(self.fixture.keepa,category_tree=[{'catId':10}])
+        bypass={'amazon_category_exclusion'}
+        for changed in (replace(keepa,is_adult=True),replace(keepa,product_type=1,root_category=637394)):
+            self.assertNotEqual(self.evaluate(changed,bypass_rules=bypass).listing_status,'eligible')
+        self.fixture.amazon.page_asin='B000OTHER1'
+        self.assertNotEqual(self.evaluate(keepa,bypass_rules=bypass).listing_status,'eligible')
+
     def test_seller_bypass_and_word_substrings_still_reach_the_full_evaluator(self):
         self.fixture.master.prohibited_words_rakuten=["OU"]
         self.stack.enter_context(patch.object(service,"load_groups",return_value=("test",{"ou":"block"})))

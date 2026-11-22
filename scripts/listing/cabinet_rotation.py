@@ -9,6 +9,7 @@ from xml.sax.saxutils import escape as xml_escape
 import requests
 
 from scripts.listing.rakuten_transport import build_rakuten_auth_headers
+from scripts.listing.cabinet_retry import cabinet_request_with_retry
 
 
 CABINET_FOLDERS_GET_ENDPOINT = "https://api.rms.rakuten.co.jp/es/1.0/cabinet/folders/get"
@@ -71,12 +72,15 @@ def list_cabinet_folders(
     folders: list[dict[str, Any]] = []
     offset = 1
     while True:
-        response = get(
-            CABINET_FOLDERS_GET_ENDPOINT,
-            headers=request_headers,
-            params={"offset": offset, "limit": 100},
-            timeout=30,
-        )
+        try:
+            response = cabinet_request_with_retry(lambda: get(
+                CABINET_FOLDERS_GET_ENDPOINT,
+                headers=request_headers,
+                params={"offset": offset, "limit": 100},
+                timeout=30,
+            ), name='folder list')
+        except requests.RequestException as exc:
+            raise CabinetRotationError(f'R-Cabinet folder list request failed: {type(exc).__name__}') from exc
         if not 200 <= int(response.status_code) < 300:
             raise CabinetRotationError(f"R-Cabinet folder list HTTP {response.status_code}: {str(response.text or '')[:300]}")
         page, total = _parse_folders(str(response.text or ""))

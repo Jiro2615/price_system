@@ -19,9 +19,10 @@
 ### Amazonカテゴリ除外（2026-10-17追加）
 
 - Web Orchestratorの「Amazonカテゴリ除外」（`#amazon-category-exclusions`）でカテゴリID、確認用の名前、有効／無効を編集する。全店舗共通。名前の部分一致ではなくカテゴリIDで判定する。
-- 指定カテゴリ自身と、その配下の商品を通常出品・条件無視出品の両方から除外する。Keepaの`category_tree`の祖先ID、または直接の`category_id`との一致を使う。有効な除外設定がありカテゴリ階層を確認できない商品は`missing_required_data`で保留する。
+- 指定カテゴリ自身と、その配下の商品を通常出品・条件無視出品の両方から除外する。条件無視出品で「Amazonカテゴリ除外（ファッションなど）」を明示的にチェックした場合だけ、この除外を無視する（初期値は未チェック）。Keepaの`category_tree`の祖先ID、または直接の`category_id`との一致を使う。有効な除外設定がありカテゴリ階層を確認できない商品は、チェック済みでも`missing_required_data`で保留する。ASIN一致・成人向け・オンラインコード納品等の必須判定は解除しない。
 - 保存先は共有PostgreSQLの`public.amazon_category_exclusions`。最初の明示的な保存時に作成する。画面の読み込みと出品判定は読み取りだけで、テーブルがまだ無ければ除外設定なしとして従来どおり動作する。DB取得失敗時は出品を停止する。
 - 設定変更はバッチの準備判定で最大30秒のキャッシュ後に反映。実送信では待機枠を取得した後、Cabinet操作の前と送信サービス入口で最新設定を読み直す。保存済みeligible結果や再開処理も対象。カテゴリ除外を過去NGとして固定保存しないため、設定解除後は再判定できる。
+- 明示的な除外無視は`--ignore-rules amazon_category_exclusion`から準備結果の`force_bypass_rules`へ引き継ぎ、実送信直前にも適用する。無視した理由は`forced_bypass_checks`へ記録する。共有のカテゴリ除外設定は変更しない。保存結果にこの設定がない過去ジョブは無視しない。チェック済みでも設定DBの取得失敗では出品を止める。
 - 実装は`scripts/listing/amazon_category_policy.py`、`master_loader.py`、`prepare_service.py`、`listing_evaluator.py`、`real_execute_service.py`、`listing_execute_service.py`。画面側は隣接する`web_orchestrator/scripts/amazon_category_editor.py`と`assets/app.js`。今回の作業環境では`C:\rakuten\price_system_listing`と`C:\rakuten\web_orchestrator`を使用。
 - 全出品PCに同じ更新が必要。更新済みOrchestratorの一括出品コマンドは`--require-amazon-category-policy`を渡すため、非対応の旧版ワーカーは実行前に引数エラーで停止する。更新前から実行中の旧版ジョブや、旧版Orchestratorからの起動には遡って適用されない。
 - 検証用: `python -X utf8 -B tests/run_amazon_category_regression.py`。実DB・HTTPを禁止し、親カテゴリの除外、強制出品、出品直前・再開時の阻止、従来のモック実行を確認する。Web側は`tests/test_amazon_category_editor.py`、`tests/test_amazon_category_ui.cjs`、`tests/test_force_listing_marketplace.py`。
@@ -423,6 +424,13 @@ R-Cabinet送信ルール:
 - `.jpg` を含める。
 - XML previewにASIN由来名を出さない。
 - local cache側のファイル名にASINが残るのは許容。ただし楽天へ送る値には使わない。
+
+一時エラーの再試行（2026-11-19）:
+
+- フォルダ一覧の取得と、同じ保存先への画像上書き送信だけ、HTTP 408・429・500・502・503・504と接続切断・タイムアウトを再試行する。2秒・5秒・10秒待ち、最大3回再試行（初回を含め4回）。成功したらすぐ続行する。
+- `Retry-After`があれば指定時間以上待つ。60秒を超える待機指定は短縮して再送せず、その商品の失敗として返す。401・403・証明書エラー、HTTP成功時の業務エラーは再試行しない。
+- 画像は毎回ファイルを開き直し、同じフォルダ・ファイル名で`overWrite=true`として送る。商品登録全体のやり直しや新しい画像名の発行はしない。フォルダ新規作成は重複作成を避けるため自動再送しない。
+- 各再試行では理由・待機秒数・回数だけ1行記録し、認証情報・送信データはログへ出さない。実装は`scripts/listing/cabinet_retry.py`、検証は`tests/test_cabinet_retry.py`。
 
 例:
 

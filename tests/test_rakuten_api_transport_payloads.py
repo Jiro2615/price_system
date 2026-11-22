@@ -144,6 +144,9 @@ class RakutenApiTransportPayloadTests(unittest.TestCase):
 </result>"""
 
         class FakeSession:
+            def close(self):
+                captured["closed"] = True
+
             def post(self, endpoint, headers=None, data=None, files=None, timeout=None):
                 captured["endpoint"] = endpoint
                 captured["headers"] = dict(headers or {})
@@ -172,6 +175,7 @@ class RakutenApiTransportPayloadTests(unittest.TestCase):
                 result = upload_image_via_requests(request)
 
         self.assertEqual(result.upload_status, "uploaded")
+        self.assertTrue(captured["closed"])
         self.assertEqual(captured["data_keys"], ["xml"])
         self.assertEqual(captured["file_tuple_name"], "20260711105704_187_1.jpg")
         self.assertEqual(result.rakuten_image_url, "/r_2025042547/listing_test/20260711105704_187_1.jpg")

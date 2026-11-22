@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from scripts.listing.attribute_policy import resolve_required_attributes
 from scripts.listing.book_format import digital_book_reason, prepend_book_format
 from scripts.listing.game_delivery_policy import game_delivery_block
-from scripts.listing.amazon_category_policy import category_exclusion_result
+from scripts.listing.amazon_category_policy import BYPASS_RULE, category_exclusion_result, can_bypass_category
 from scripts.listing.attribute_resolver import build_resolved_fields
 from scripts.listing.common_settings import build_seller_count_evaluation, load_listing_common_settings
 from scripts.listing.compliance_text import validate_advertiser_name
@@ -358,7 +358,7 @@ def evaluate_listing(
     if delivery_block:
         return EvaluationResult(delivery_block["listing_status"], delivery_block["listing_reason"], matched_rules, warnings)
     category_block = None if content_refresh else category_exclusion_result(keepa_result, master_data.amazon_category_exclusions)
-    if category_block:
+    if category_block and not can_bypass_category(category_block, bypass_rules):
         return EvaluationResult(category_block['listing_status'], category_block['listing_reason'],
                                 [MatchedRule('amazon_category', str(key), category_block['listing_reason'])
                                  for key in category_block['matched_category_ids']], warnings)
@@ -372,6 +372,9 @@ def evaluate_listing(
     def record_bypass(rule: str, reason: str) -> None:
         forced_bypass_checks.append({"rule": rule, "reason": reason})
         warnings.append(f"条件無視で通過: {reason}")
+
+    if can_bypass_category(category_block, bypass_rules):
+        record_bypass(BYPASS_RULE, category_block['listing_reason'])
 
     if master_data.missing_files:
         warnings.append("missing master files: " + ", ".join(master_data.missing_files))

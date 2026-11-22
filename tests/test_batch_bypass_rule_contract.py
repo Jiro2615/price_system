@@ -21,7 +21,7 @@ def parser_scope():
 class BypassContractTests(unittest.TestCase):
     def test_web_payload_rules_accepted(self):
         rules = ('blacklist', 'past_ng', 'prohibited_words', 'missing_attributes',
-                 'seller_count', 'regulated_evidence', 'rakuten_marketplace_evidence')
+                 'seller_count', 'regulated_evidence', 'rakuten_marketplace_evidence', 'amazon_category_exclusion')
         self.assertEqual(parser_scope()['parse_bypass_rules'](','.join(rules)), rules)
 
     def test_unknown_rule_still_rejected(self):

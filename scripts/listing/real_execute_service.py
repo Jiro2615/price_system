@@ -453,6 +453,7 @@ def build_real_execute_result(
     # Recheck after the write slot is acquired, before Cabinet writes.
     try:
         category_block = None if request.content_refresh else check_current_categories(dry_run_result)
+        result['forced_bypass_checks'] = list(dry_run_result.get('forced_bypass_checks') or [])
     except RuntimeError as exc:
         result['blocking_reasons'] = [str(exc)]
         result['final_status'] = 'blocked'

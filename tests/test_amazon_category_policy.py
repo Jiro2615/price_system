@@ -93,6 +93,47 @@ class CategoryPolicyTests(unittest.TestCase):
         self.assertEqual(result['final_state'], 'blocked')
         download.assert_not_called()
 
+    def test_explicit_saved_opt_out_applies_at_both_send_gates_and_is_audited(self):
+        dry = self.dry_result()
+        dry['force_bypass_rules'] = [policy.BYPASS_RULE]
+        with patch.object(policy, 'load_category_exclusions', return_value={20: 'ファッション'}):
+            self.assertIsNone(policy.check_current_categories(dry))
+            self.assertIsNone(policy.check_current_categories(dry))
+        notes = [x for x in dry['forced_bypass_checks'] if x['rule']==policy.BYPASS_RULE]
+        self.assertEqual(len(notes), 1)
+        self.assertIn('ファッション', notes[0]['reason'])
+
+        class ReachedNextStage(Exception): pass
+        with patch.object(policy, 'load_category_exclusions', return_value={20: 'ファッション'}), \
+             patch.object(execute, 'validate_advertiser_payload', side_effect=ReachedNextStage):
+            with self.assertRaises(ReachedNextStage):
+                execute.execute_listing(execute.ExecuteListingRequest(dry, execute=True, approved=True))
+        req = real.RealExecuteRequest(asin=dry['asin'], store=dry['store_code'], management_number='test',
+            readiness_json=Path('ready'), dry_run_json=Path('dry'), preflight_json=Path('preflight'),
+            mock_result_json=Path('mock'), execute=True, approved=True, confirm_real_api=True, allow_live_transport=True)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(real,'load_json',side_effect=lambda p:dry if p==Path('dry') else {}))
+            for name,value in [('_validate_readiness_inputs',[]),('_validate_execute_guards',[]),
+                               ('_build_transport_ready_summary',{'ready':True}),('_current_history_block_reason',None)]:
+                stack.enter_context(patch.object(real,name,return_value=value))
+            stack.enter_context(patch.object(policy,'load_category_exclusions',return_value={20:'ファッション'}))
+            with self.assertRaises(ReachedNextStage):
+                real.build_real_execute_result(req,cabinet_folder_resolver=Mock(side_effect=ReachedNextStage))
+
+    def test_opt_out_cannot_hide_unknown_categories_or_db_failure(self):
+        dry = {**self.dry_result(), 'force_bypass_rules':[policy.BYPASS_RULE], 'keepa_result':{}}
+        with patch.object(policy, 'load_category_exclusions', return_value={20:'ファッション'}):
+            self.assertEqual(policy.check_current_categories(dry)['listing_status'],'missing_required_data')
+        with patch.object(policy, 'load_category_exclusions', side_effect=RuntimeError('設定取得失敗')):
+            with self.assertRaises(RuntimeError):
+                policy.check_current_categories(dry)
+
+    def test_only_explicit_rule_list_allows_category_opt_out(self):
+        for value in (None, False, True, policy.BYPASS_RULE, ['category'], []):
+            with self.subTest(value=value), patch.object(policy,'load_category_exclusions',return_value={20:'除外'}):
+                dry = {**self.dry_result(), 'force_bypass_rules':value}
+                self.assertEqual(policy.check_current_categories(dry)['listing_status'],'business_ng')
+
     def test_saved_game_payload_is_blocked_at_outer_gate(self):
         dry = {**self.dry_result(), "keepa_result":{"product_type":1,"category_id":637394}}
         req = real.RealExecuteRequest(asin=dry["asin"], store=dry["store_code"], management_number="test",

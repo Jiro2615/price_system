@@ -3,6 +3,14 @@ from __future__ import annotations
 
 from scripts.db_config import connect_db
 
+BYPASS_RULE = 'amazon_category_exclusion'
+
+
+def can_bypass_category(block, bypass_rules):
+    # Only the operator's category exclusion is optional, never missing ancestry.
+    return bool(block and block.get('listing_status') == 'business_ng'
+                and block.get('matched_category_ids') and BYPASS_RULE in bypass_rules)
+
 
 def category_id(value):
     text = str(value).strip()
@@ -57,4 +65,12 @@ def category_exclusion_result(product, rules):
 
 
 def check_current_categories(dry_run_result):
-    return category_exclusion_result(dry_run_result.get('keepa_result'), load_category_exclusions())
+    block = category_exclusion_result(dry_run_result.get('keepa_result'), load_category_exclusions())
+    rules = dry_run_result.get('force_bypass_rules')
+    if can_bypass_category(block, rules if isinstance(rules, list) else ()):
+        note = {'rule': BYPASS_RULE, 'reason': block['listing_reason']}
+        checks = dry_run_result.setdefault('forced_bypass_checks', [])
+        if note not in checks:
+            checks.append(note)
+        return None
+    return block

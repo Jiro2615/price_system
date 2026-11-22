@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Any, Callable
 from xml.etree import ElementTree as ET
 
+import requests
+
 from scripts.listing.models import sanitize_for_output
+from scripts.listing.cabinet_retry import cabinet_request_with_retry
 from scripts.listing.rakuten_transport import build_rakuten_auth_headers, create_requests_session, summarize_response
 
 
@@ -130,7 +133,6 @@ def upload_image_via_requests(request: RakutenImageUploadRequest) -> RakutenImag
             error_message=f"local image file not found: {local_path}",
         )
 
-    session = create_requests_session()
     metadata = dict(request.metadata or {})
     endpoint = str(metadata.get("upload_endpoint") or "https://api.rms.rakuten.co.jp/es/1.0/cabinet/file/insert")
     shop_url = str(metadata.get("shop_url") or "").strip()
@@ -147,15 +149,30 @@ def upload_image_via_requests(request: RakutenImageUploadRequest) -> RakutenImag
     )
     headers = build_rakuten_auth_headers(store_code=request.store_code, accept="text/xml", content_type=None, extra_headers=request.headers or {})
     data: dict[str, str] = {"xml": xml_body}
+    session = create_requests_session()
 
-    with local_path.open("rb") as fh:
-        response = session.post(
-            endpoint,
-            headers=headers,
-            data=data,
-            files={"file": (destination_file_name, fh, "image/jpeg")},
-            timeout=request.timeout_seconds,
+    def send_same_image():
+        # A new handle per attempt sends all bytes, to the identical folder/path.
+        # overWrite=true and product-specific names prevent duplicate images.
+        with local_path.open("rb") as fh:
+            return session.post(
+                endpoint,
+                headers=headers,
+                data=data,
+                files={"file": (destination_file_name, fh, "image/jpeg")},
+                timeout=request.timeout_seconds,
+            )
+
+    try:
+        response = cabinet_request_with_retry(send_same_image, name='image upload')
+    except requests.RequestException as exc:
+        return RakutenImageUploadResult(
+            upload_status='failed', rakuten_image_url=None,
+            request_summary=build_image_request_summary(request), response_status=None,
+            error_type='transport_error', error_message=f'R-Cabinet image request failed: {type(exc).__name__}',
         )
+    finally:
+        session.close()
 
     response_text = str(getattr(response, "text", "") or "")
     response_xml_summary = _parse_cabinet_insert_response(response_text)

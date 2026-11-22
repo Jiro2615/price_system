@@ -18,7 +18,7 @@ from scripts.listing.dry_run_summary import (
 )
 from scripts.listing.image_plan import build_image_download_plan
 from scripts.listing.listing_evaluator import evaluate_listing
-from scripts.listing.amazon_category_policy import category_exclusion_result
+from scripts.listing.amazon_category_policy import category_exclusion_result, can_bypass_category
 from scripts.listing.management_number import build_management_number_bundle_from_selected, generate_management_number_bundle
 from scripts.listing.models import AmazonCheckResult, EvaluationResult, KeepaProductData, ListingCommonSettings, MasterData, ResolvedField, StoreSettings
 from scripts.listing.listing_text_policy import normalize_listing_text_policy_mode
@@ -361,6 +361,7 @@ def _base_result(
     provisional_genre_candidate: dict[str, object] | None = None,
     compliance_evidence: dict[str, object] | None = None,
     forced_bypass_checks: list[dict[str, object]] | None = None,
+    force_bypass_rules: tuple[str, ...] = (),
 ) -> dict[str, object]:
     genre_id_value = None
     if item_payload is not None:
@@ -443,6 +444,7 @@ def _base_result(
         "provisional_genre_candidate": provisional_genre_candidate or {},
         "compliance_evidence": compliance_evidence or {},
         "forced_bypass_checks": forced_bypass_checks or [],
+        "force_bypass_rules": list(force_bypass_rules),
         "warnings": computed_warnings,
         "missing_master_files": missing_master_files,
         "master_dir": str(Path(master_dir).resolve()),
@@ -713,7 +715,7 @@ def prepare_listing(
                 master_dir=Path(request.master_dir), store_settings=store_settings, common_settings=common_settings,
             )
     category_block = None if request.update_existing else category_exclusion_result(keepa_result, master_data.amazon_category_exclusions)
-    if category_block:
+    if category_block and not can_bypass_category(category_block, bypass_rules):
         return _base_result(
             mode=mode, asin=asin, amazon_result=amazon_result, keepa_result=keepa_result,
             listing_status=category_block['listing_status'], listing_reason=category_block['listing_reason'],
@@ -968,6 +970,7 @@ def prepare_listing(
             provisional_genre_candidate=evaluation.provisional_genre_candidate,
             compliance_evidence=evaluation.compliance_evidence,
             forced_bypass_checks=evaluation.forced_bypass_checks,
+            force_bypass_rules=request.bypass_rules,
         )
 
     requested_management_number = request.management_number.strip()
@@ -1057,6 +1060,7 @@ def prepare_listing(
         provisional_genre_candidate=evaluation.provisional_genre_candidate,
         compliance_evidence=evaluation.compliance_evidence,
         forced_bypass_checks=evaluation.forced_bypass_checks,
+        force_bypass_rules=request.bypass_rules,
     )
     if request.update_existing:
         prepared["content_refresh"] = True
