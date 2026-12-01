@@ -12,6 +12,7 @@ from pathlib import Path
 from scripts.rakuten_listing_batch_dry_run import MAX_ASINS, load_asins, parse_bypass_rules, parse_minimum_rakuten_shops
 from scripts.listing.amazon_bridge import fetch_amazon_result
 from scripts.listing.batch_local_data import BatchLocalData, LazyAmazonPages
+from scripts.listing.batch_shutdown import finish_item, report_error, run_listing_cli, settle
 from scripts.listing.chatwork_hold import ListingTabHold
 from scripts.listing.mock_execute_service import build_mock_execute_result
 from scripts.listing.models import sanitize_for_output, to_jsonable
@@ -161,6 +162,12 @@ async def run_batch(args: argparse.Namespace, asins: list[str]) -> int:
     preparation_allowed = asyncio.Event()
     preparation_allowed.set()
     loop = asyncio.get_running_loop()
+    preparations = []
+
+    def start_preparing(coro):
+        task = asyncio.create_task(coro)
+        preparations.append(task)
+        return task
 
     def delete_stage(stage, blocker):
         loop.call_soon_threadsafe(preparation_allowed.clear if stage == 'waiting' else preparation_allowed.set)
@@ -344,7 +351,7 @@ async def run_batch(args: argparse.Namespace, asins: list[str]) -> int:
 
     async def close_local_stage() -> None:
         workers = [
-            asyncio.create_task(run_local_precheck_worker(worker_number + 1))
+            start_preparing(run_local_precheck_worker(worker_number + 1))
             for worker_number in range(local_precheck_workers)
         ]
         await feed_local_prechecks()
@@ -353,7 +360,7 @@ async def run_batch(args: argparse.Namespace, asins: list[str]) -> int:
 
     async def close_amazon_stage() -> None:
         await asyncio.gather(
-            *(run_amazon_precheck_worker(tab_number + 1) for tab_number in range(args.prepare_workers))
+            *(start_preparing(run_amazon_precheck_worker(tab_number + 1)) for tab_number in range(args.prepare_workers))
         )
         await prepared_queue.put(None)
 
@@ -484,26 +491,39 @@ async def run_batch(args: argparse.Namespace, asins: list[str]) -> int:
         f"buffer={pipeline_buffer_size}",
         flush=True,
     )
-    local_stage = asyncio.create_task(close_local_stage())
-    keepa_stage = asyncio.create_task(run_keepa_prechecks())
-    amazon_stage = asyncio.create_task(close_amazon_stage())
-    with results_path.open("w", encoding="utf-8") as handle:
-        async for prepared_item in ordered_prepared_items(prepared_queue, len(asins)):
-            index, asin, dry = prepared_item
-            # Do not terminate/recreate this process or rebuild its ASIN list.
-            # One lease includes RMS, DB sync, and the durable local result.
-            async with item_turn(asin) as deleted:
-                result = ({'asin': asin, 'final_status': 'deleted_during_run',
-                           'listing_reason': 'この出品処理中に削除が指定されたため再出品しません',
-                           'external_actions_performed': False}
-                          if deleted else await execute_one(index, asin, dry))
-                refresh_stage("completed" if result.get("final_status") == "completed" else "failed",
-                              final_status=str(result.get("final_status") or "unknown"))
-                result["batch_index"] = index
-                handle.write(json.dumps(to_jsonable(sanitize_for_output(result)), ensure_ascii=False) + "\n"); handle.flush()
-                print(f"LISTING_BATCH_EXECUTE_PROGRESS {index}/{len(asins)} asin={asin} status={result.get('final_status')}", flush=True)
-            outstanding_items.release()
-    await asyncio.gather(local_stage, keepa_stage, amazon_stage)
+    saved = 0
+    async def write_result(index, asin, dry, deleted, handle):
+        nonlocal saved
+        result = ({'asin': asin, 'final_status': 'deleted_during_run',
+                   'listing_reason': 'この出品処理中に削除が指定されたため再出品しません',
+                   'external_actions_performed': False}
+                  if deleted else await execute_one(index, asin, dry))
+        refresh_stage("completed" if result.get("final_status") == "completed" else "failed",
+                      final_status=str(result.get("final_status") or "unknown"))
+        result["batch_index"] = index
+        handle.write(json.dumps(to_jsonable(sanitize_for_output(result)), ensure_ascii=False) + "\n"); handle.flush()
+        saved = index
+        print(f"LISTING_BATCH_EXECUTE_PROGRESS {index}/{len(asins)} asin={asin} status={result.get('final_status')}", flush=True)
+
+    try:
+        stages = [start_preparing(coro()) for coro in (close_local_stage, run_keepa_prechecks, close_amazon_stage)]
+        with results_path.open("w", encoding="utf-8") as handle:
+            async for index, asin, dry in ordered_prepared_items(prepared_queue, len(asins)):
+                async with item_turn(asin) as deleted:
+                    await finish_item(write_result(index, asin, dry, deleted, handle))
+                outstanding_items.release()
+        await asyncio.gather(*stages)
+    except BaseException as exc:
+        report_error("LISTING_BATCH_INTERRUPTED", exc, saved=saved, total=len(asins),
+                     next_unsaved=asins[saved] if saved < len(asins) else "-")
+        raise
+    finally:
+        for task in preparations:
+            if not task.done():
+                task.cancel()
+        clean = await settle({*preparations, asyncio.create_task(prepare_pages.close())}, 10)
+    if not clean:
+        raise RuntimeError("出品準備処理を正常に終了できませんでした。出品は再実行していません")
     summary = {"mode": "real_execute", "store": args.store, "input_count": len(asins), "completed_count": completed, "results_jsonl": str(results_path), "completed_at": datetime.now(timezone.utc).isoformat(),
                "require_minimum_same_jan_listings": args.require_minimum_same_jan_listings,
                "minimum_rakuten_shops": args.minimum_rakuten_shops}
@@ -514,7 +534,7 @@ async def run_batch(args: argparse.Namespace, asins: list[str]) -> int:
 
 def main() -> int:
     args = parse_args()
-    return asyncio.run(run_batch(args, load_asins(args.asin_file)))
+    return run_listing_cli(run_batch(args, load_asins(args.asin_file)))
 
 
 if __name__ == "__main__":

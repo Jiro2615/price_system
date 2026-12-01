@@ -97,3 +97,24 @@ class LazyAmazonPages:
                     self._error = exc
                     raise
             return self._pages[tab_number - 1]
+
+    async def close(self):
+        # The factory launches a private browser via async_playwright().start().
+        # Stop that driver (and its launched browser); never touch other Chrome.
+        resources, self._resources = self._resources, None
+        self._pages = None
+        if resources is None:
+            return
+        driver, browser, _, _ = resources
+        try:
+            if browser is not None:
+                closing = asyncio.create_task(browser.close())
+                done, _ = await asyncio.wait({closing}, timeout=3)
+                if done:
+                    closing.result()
+                else:
+                    closing.cancel()
+                    raise TimeoutError("出品用ブラウザの終了応答がありません")
+        finally:
+            if driver is not None:
+                await driver.stop()
