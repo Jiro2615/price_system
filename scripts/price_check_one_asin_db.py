@@ -242,6 +242,44 @@ _DELIVERY_DATE_RANGE_PATTERN = re.compile(
     r"(?:[-〜～–—](?:(?P<end_month>\d{1,2})月)?(?P<end_day>\d{1,2})日?)?"
 )
 
+_RELATIVE_DAY = {"本日": 0, "今日": 0, "明日": 1, "翌日": 1}
+_LABELLED_DELIVERY = re.compile(
+    r"(?P<label>無料配送|最も早い配送)[:：は]?"
+    r"(?P<relative>本日|今日|明日|翌日)?"
+    rf"(?:{_DELIVERY_DATE_RANGE_PATTERN.pattern})?"
+    r"(?=に?(?:お届け|配達|到着)|$|または|最も早い配送|無料配送|[／/|])"
+)
+
+
+def earlier_labelled_delivery(text: str) -> Optional[str]:
+    """Compare the ends of two named promises from ONE offer, not other dates in its text."""
+    if not text or "無料配送" not in text or "最も早い配送" not in text:
+        return None
+    primary = re.split(r"Amazonの他の出品者|すべての出品", text, maxsplit=1)[0]
+    normalized = re.sub(r"\s+", "", primary)
+    normalized = re.sub(r"[（(][月火水木金土日](?:曜(?:日)?)?[）)]|[月火水木金土日]曜(?:日)?", "", normalized)
+    choices = {}
+    for match in _LABELLED_DELIVERY.finditer(normalized):
+        relative = match["relative"]
+        if match["start_month"]:
+            month = int(match["end_month"] or match["start_month"])
+            day = int(match["end_day"] or match["start_day"])
+            days = calc_diff_days(month, day)
+            if days is None:
+                return None
+            promise = f"{month}月{day}日"
+        elif relative:
+            days, promise = _RELATIVE_DAY[relative], relative
+        else:
+            continue
+        label = match["label"]
+        if label in choices and choices[label][0] != days:
+            return None  # Ambiguous duplicate; keep the established judgement.
+        choices[label] = (days, f"{label} {promise}にお届け")
+    if len(choices) == 2:
+        return min(choices.values(), key=lambda choice: choice[0])[1]
+    return None
+
 
 def delivery_promise_end_date(
     text: str, *, require_delivery_context: bool = False
@@ -389,6 +427,10 @@ def parse_shipping_status(in_text: str) -> tuple[str, str]:
 
     if "通常1~2か月以内に発送します" in text:
         return "NG", "発送遅い"
+
+    selected = earlier_labelled_delivery(in_text)
+    if selected:
+        text = selected
 
     if re.search(r"(お届け|配送|配達|到着).{0,30}(明日|翌日|本日|今日)", text):
         return "OK", "配送OK"
@@ -917,8 +959,8 @@ async def read_buybox_info(page) -> dict[str, Any]:
 
     root = await get_selected_new_buybox_row(page)
     if root is None:
-        buybox = page.locator("#buybox")
-        root = buybox if await buybox.count() > 0 else page
+        # Delivery alternatives must belong to this offer, never the entire page.
+        root = page.locator("#buybox")
 
     try:
         if await root.count() == 0:
@@ -1125,6 +1167,10 @@ async def read_lowest_amazon_fulfilled_offer(page, quantity: int = 1) -> Optiona
             delivery_price = await delivery_node.get_attribute("data-csa-c-delivery-price") if await delivery_node.count() else ""
             delivery_time = await delivery_node.get_attribute("data-csa-c-delivery-time") if await delivery_node.count() else ""
             offer_text = await safe_inner_text(offer)
+            # The first delivery attribute can contain the free option only.
+            # Compare alternatives on this card; keep the original free-postage gate below.
+            delivery_time = (earlier_labelled_delivery(offer_text)
+                             or earlier_labelled_delivery(delivery_time or "") or delivery_time)
             if (
                 # AOD cards can omit the condition label.  As with the Buy
                 # Box, accept an unmarked offer and reject only explicit

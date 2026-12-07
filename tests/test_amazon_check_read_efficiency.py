@@ -154,6 +154,17 @@ class FullOfferDecisionTests(unittest.IsolatedAsyncioTestCase):
         load.assert_awaited_once_with(page)
         return result
 
+    async def test_two_dates_from_same_offer_only_and_free_postage_still_required(self):
+        dates = "新品 無料配送 12月16日にお届け または 最も早い配送 12月10日にお届け"
+        with patch.object(checker, 'calc_diff_days', side_effect=lambda month, day: day - 7):
+            result = await self.inspect([offer(1200, condition=dates, delivery='12月16日')])
+            self.assertEqual(result['delivery'], '最も早い配送 12月10日にお届け')
+            self.assertIsNone(await self.inspect([offer(1200, condition=dates, delivery='12月16日', postage='有料')]))
+            self.assertIsNone(await self.inspect([
+                offer(1200, condition='新品 無料配送 12月16日にお届け', delivery='12月16日'),
+                offer(1200, condition=dates, delivery='12月10日', ship='別の出品者'),
+            ]))
+
     async def test_still_checks_all_offers_and_selects_lowest_not_first(self):
         result = await self.inspect([offer(1700), offer(1200), offer(1500)])
         self.assertEqual(result['price'], 1200)

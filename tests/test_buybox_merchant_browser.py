@@ -65,6 +65,25 @@ class BuyboxMerchantBrowserTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(checker.judge_basic_ng(text), '')
             self.assertEqual(checker.parse_shipping_status(text)[0], 'OK')
 
+    async def test_listing_bridge_for_4866222220_with_observed_delivery_promises(self):
+        from scripts.listing.amazon_bridge import fetch_amazon_result
+        from scripts.listing.prepare_service import _classify_amazon_result
+        asin = '4866222220'
+        url = checker.build_amazon_product_url(asin)
+        delivery = ('無料配送 12月16日 水曜日にお届け 詳細を見る または '
+                    '最も早い配送 12月10日 木曜日にお届け（8 時間 46 分以内にご注文の場合）')
+        html = (f'<meta charset="utf-8"><input id="ASIN" value="{asin}">'
+                f'<link rel="canonical" href="{url}"><span id="productTitle">日本創世史</span>'
+                + fixture(delivery=delivery, condition='新品 残り20点'))
+        # The only successful navigation is this local response, not an Amazon request.
+        await self.page.route(url, lambda route: route.fulfill(content_type='text/html; charset=utf-8', body=html))
+        with patch.object(checker, 'date', wraps=date) as clock:
+            clock.today.return_value = date(2026, 12, 7)
+            result = await fetch_amazon_result(asin, page=self.page)
+        self.assertEqual((result.page_asin, result.title, result.shipping_status),
+                         (asin, '日本創世史', '配送OK'))
+        self.assertIsNone(_classify_amazon_result(asin, result))
+
     async def test_old_visible_labels_still_work(self):
         for label in ('出荷元 / 販売元 Amazon.co.jp', '出荷元 Amazon.co.jp 販売元 他店'):
             with self.subTest(label=label):
