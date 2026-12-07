@@ -76,6 +76,8 @@ def fetch_inventory_targets(store_code: str | None, limit: int) -> list[dict[str
     where = [
         "s.mall = 'rakuten'",
         "sp.enabled = TRUE",
+        "(sp.force_stop IS NOT TRUE OR sp.target_stock = 0)",
+        "COALESCE(sp.current_status, '') NOT IN ('delete_pending','deleted','rms_deleted')",
         "sp.target_stock IS NOT NULL",
         "COALESCE(sp.current_stock, -999999) <> sp.target_stock",
         "sp.mall_item_code IS NOT NULL",
@@ -160,6 +162,7 @@ def fetch_inventory_zero_target(store_code: str, asin: str) -> list[dict[str, An
           AND s.store_code = %s
           AND UPPER(sp.asin) = UPPER(%s)
           AND sp.enabled = TRUE
+          AND COALESCE(sp.current_status, '') NOT IN ('delete_pending','deleted','rms_deleted')
           AND COALESCE(sp.mall_item_code, '') <> ''
         ORDER BY sp.updated_at DESC NULLS LAST
         LIMIT 1
@@ -324,7 +327,8 @@ def update_success(cur, row: dict[str, Any]) -> None:
             SET
                 current_stock = 0,
                 target_stock = 0,
-                current_status = 'synced',
+                current_status = CASE WHEN current_status IN ('warehouse','delete_pending','deleted','rms_deleted')
+                                      THEN current_status ELSE 'synced' END,
                 api_last_synced_at = CURRENT_TIMESTAMP,
                 api_last_error = NULL,
                 updated_at = CURRENT_TIMESTAMP
@@ -338,7 +342,8 @@ def update_success(cur, row: dict[str, Any]) -> None:
         UPDATE store_products
         SET
             current_stock = target_stock,
-            current_status = 'synced',
+            current_status = CASE WHEN current_status IN ('warehouse','delete_pending','deleted','rms_deleted')
+                                  THEN current_status ELSE 'synced' END,
             api_last_synced_at = CURRENT_TIMESTAMP,
             api_last_error = NULL,
             updated_at = CURRENT_TIMESTAMP

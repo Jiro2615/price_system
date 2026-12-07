@@ -1,6 +1,7 @@
 import argparse
 import csv
 from pathlib import Path
+from typing import Any
 
 from db_config import connect_db
 
@@ -163,7 +164,8 @@ def upsert_store_product(conn, store_id: int, item: dict[str, Any]) -> str:
     manage_number = item["manage_number"]
     sku_code = item["sku_code"]
 
-    current_status = "warehouse" if item.get("warehouse") == "1" else "synced"
+    # A partial price/SKU CSV need not carry an item-level visibility flag.
+    current_status = {"1": "warehouse", "0": "synced"}.get(item.get("warehouse"))
 
     with conn.cursor() as cur:
         cur.execute(
@@ -175,13 +177,15 @@ def upsert_store_product(conn, store_id: int, item: dict[str, Any]) -> str:
                 item_name = %s,
                 current_price = %s,
                 current_stock = %s,
-                current_status = %s,
+                current_status = COALESCE(%s, current_status),
                 api_last_synced_at = CURRENT_TIMESTAMP,
                 api_last_error = NULL,
                 updated_at = CURRENT_TIMESTAMP
             WHERE store_id = %s
               AND mall_item_code = %s
               AND COALESCE(sku_code, '') = COALESCE(%s, '')
+              AND enabled IS TRUE AND force_stop IS NOT TRUE
+              AND COALESCE(current_status,'') NOT IN ('delete_pending','deleted','rms_deleted')
             """,
             (
                 manage_number,
@@ -198,6 +202,14 @@ def upsert_store_product(conn, store_id: int, item: dict[str, Any]) -> str:
 
         if cur.rowcount > 0:
             return "updated"
+
+        cur.execute(
+            """SELECT 1 FROM store_products WHERE store_id=%s AND mall_item_code=%s
+               AND COALESCE(sku_code, '') = COALESCE(%s, '') LIMIT 1""",
+            (store_id, manage_number, sku_code),
+        )
+        if cur.fetchone():
+            return "skipped"
 
         cur.execute(
             """
@@ -237,7 +249,7 @@ def upsert_store_product(conn, store_id: int, item: dict[str, Any]) -> str:
                 item.get("item_name") or "",
                 item.get("current_price"),
                 item.get("current_stock"),
-                current_status,
+                current_status or "synced",
             ),
         )
 
@@ -287,6 +299,7 @@ def main() -> int:
 
     inserted = 0
     updated = 0
+    skipped = 0
     errors = 0
 
     try:
@@ -298,6 +311,8 @@ def main() -> int:
 
                 if result == "inserted":
                     inserted += 1
+                elif result == "skipped":
+                    skipped += 1
                 else:
                     updated += 1
 
@@ -318,6 +333,7 @@ def main() -> int:
     print("取り込み完了")
     print(f"  inserted: {inserted}")
     print(f"  updated : {updated}")
+    print(f"  skipped : {skipped}")
     print(f"  errors  : {errors}")
 
     return 0

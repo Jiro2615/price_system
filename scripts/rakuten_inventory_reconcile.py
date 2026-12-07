@@ -127,7 +127,8 @@ def save_success(cur, product_id: int, quantity: int) -> None:
         """
         UPDATE store_products
         SET current_stock = %s,
-            current_status = 'rms_reconciled',
+            current_status = CASE WHEN current_status IN ('warehouse','delete_pending','deleted','rms_deleted')
+                                  THEN current_status ELSE 'rms_reconciled' END,
             rms_inventory_checked_at = CURRENT_TIMESTAMP,
             rms_inventory_last_error = '',
             updated_at = CURRENT_TIMESTAMP

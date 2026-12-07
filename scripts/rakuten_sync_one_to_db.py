@@ -162,7 +162,8 @@ def update_store_product(
             item_name = %s,
             current_price = COALESCE(%s, current_price),
             current_stock = COALESCE(%s, current_stock),
-            current_status = 'synced',
+            current_status = CASE WHEN current_status IN ('warehouse','delete_pending','deleted','rms_deleted')
+                                  THEN current_status ELSE 'synced' END,
             api_last_synced_at = CURRENT_TIMESTAMP,
             api_last_error = NULL,
             updated_at = CURRENT_TIMESTAMP

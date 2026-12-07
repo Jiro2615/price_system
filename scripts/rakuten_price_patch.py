@@ -183,6 +183,8 @@ def fetch_price_targets(
     where = [
         "s.mall = 'rakuten'",
         "sp.enabled = TRUE",
+        "sp.force_stop IS NOT TRUE",
+        "COALESCE(sp.current_status, '') NOT IN ('delete_pending','deleted','rms_deleted')",
         "COALESCE(sp.no_price_change, FALSE) = FALSE",
         "sp.target_price IS NOT NULL",
         "COALESCE(sp.current_price, -1) <> sp.target_price",
@@ -311,6 +313,8 @@ def fetch_price_targets_from_csv(
                 where = [
                     "s.mall = 'rakuten'",
                     "sp.enabled = TRUE",
+                    "sp.force_stop IS NOT TRUE",
+                    "COALESCE(sp.current_status, '') NOT IN ('delete_pending','deleted','rms_deleted')",
                     "COALESCE(sp.no_price_change, FALSE) = FALSE",
                 ]
                 params: list[Any] = []
@@ -935,7 +939,8 @@ def update_success(cur, row: dict[str, Any], verified_price: int | None) -> None
         UPDATE store_products
         SET
             current_price = %s,
-            current_status = 'synced',
+            current_status = CASE WHEN current_status IN ('warehouse','delete_pending','deleted','rms_deleted')
+                                  THEN current_status ELSE 'synced' END,
             api_last_synced_at = CURRENT_TIMESTAMP,
             api_last_error = NULL,
             updated_at = CURRENT_TIMESTAMP

@@ -204,7 +204,8 @@ def apply_preview(path: Path, store_code: str) -> dict[str, Any]:
                     """
                     UPDATE store_products
                     SET current_price = %s,
-                        current_status = 'synced',
+                        current_status = CASE WHEN current_status IN ('warehouse','delete_pending','deleted','rms_deleted')
+                                              THEN current_status ELSE 'synced' END,
                         api_last_synced_at = CURRENT_TIMESTAMP,
                         api_last_error = NULL,
                         updated_at = CURRENT_TIMESTAMP

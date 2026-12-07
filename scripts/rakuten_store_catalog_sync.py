@@ -205,7 +205,8 @@ def catalog_rows(items: list[dict[str, Any]], shop_slug: str) -> tuple[list[dict
                     "current_price": to_int(variant.get("standardPrice")),
                     "current_stock": None,
                     "status": "warehouse" if hidden else "synced",
-                    "enabled": not hidden,
+                    # Warehouse is RMS visibility, not a local maintenance stop.
+                    "enabled": True,
                     "rakuten_genre_id": genre_id,
                     "unlimited_inventory": unlimited,
                     "rakuten_image_url": main_image_url,
@@ -300,6 +301,7 @@ def apply_rows(
     updated = 0
     inserted = 0
     deleted = 0
+    skipped = 0
     restored_asin = 0
     with conn.cursor() as cur:
         # ``genreId`` is item-level data returned by RMS Item API.  Keep it
@@ -334,8 +336,17 @@ def apply_rows(
                 [(asin,) for asin in mapped_asins],
             )
         if replace_store_products:
-            cur.execute("DELETE FROM store_products WHERE store_id = %s", (store_id,))
-            deleted = int(cur.rowcount or 0)
+            # Retain IDs (and any retry/hold records attached to them) for
+            # matching SKUs. Rebuild may only prune unprotected, absent rows.
+            supplied = {(row["manage_number"], row["sku_code"]) for row in rows}
+            missing_ids = [p["id"] for key, p in existing.items() if key not in supplied]
+            cur.execute("""
+                DELETE FROM store_products WHERE store_id = %s AND id = ANY(%s)
+                  AND enabled IS TRUE AND force_stop IS NOT TRUE
+                  AND no_price_change IS NOT TRUE AND rakuten_csv_update_blocked IS NOT TRUE
+                  AND COALESCE(current_status, '') NOT IN ('delete_pending','deleted','rms_deleted')
+            """, (store_id, missing_ids))
+            deleted = cur.rowcount
         for row in rows:
             key = (row["manage_number"], row["sku_code"])
             stock = row["current_stock"]
@@ -344,7 +355,6 @@ def apply_rows(
                 row["current_price"],
                 stock,
                 row["status"],
-                row["enabled"],
                 row["rakuten_genre_id"],
                 row["rakuten_image_url"],
                 row["rakuten_image_path"],
@@ -352,15 +362,16 @@ def apply_rows(
             )
             previous = existing.get(key)
             product_id = previous.get("id") if previous else None
-            if product_id is not None and not replace_store_products:
+            if product_id is not None:
+                mapped = asin_map.get(row["manage_number"]) if replace_store_products else None
                 cur.execute(
                     """
                     UPDATE store_products
                     SET item_name = %s,
                         current_price = COALESCE(%s, current_price),
-                        current_stock = CASE WHEN %s IS NULL THEN current_stock ELSE %s END,
+                        current_stock = COALESCE(%s, current_stock),
+                        asin = COALESCE(NULLIF(%s,''), asin),
                         current_status = %s,
-                        enabled = %s,
                         rakuten_genre_id = COALESCE(%s, rakuten_genre_id),
                         rakuten_image_url = COALESCE(NULLIF(%s, ''), rakuten_image_url),
                         rakuten_image_path = COALESCE(NULLIF(%s, ''), rakuten_image_path),
@@ -369,10 +380,15 @@ def apply_rows(
                         api_last_error = NULL,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s
+                      AND enabled IS TRUE AND force_stop IS NOT TRUE
+                      AND COALESCE(current_status, '') NOT IN ('delete_pending','deleted','rms_deleted')
                     """,
-                    (*common[:2], stock, stock, *common[3:], product_id),
+                    (*common[:3], mapped, *common[3:], product_id),
                 )
-                updated += 1
+                updated += cur.rowcount
+                if cur.rowcount and replace_store_products and (mapped or previous.get("asin")):
+                    restored_asin += 1
+                skipped += int(cur.rowcount == 0)
                 continue
             asin = asin_map.get(row["manage_number"], "") or (str(previous.get("asin") or "").strip() if previous else "")
             stock_zero_since = previous.get("stock_zero_since") if previous and stock == 0 else None
@@ -411,6 +427,7 @@ def apply_rows(
         "inserted_count": inserted,
         "deleted_store_product_count": deleted,
         "restored_asin_mapping_count": restored_asin,
+        "skipped_protected_count": skipped,
     }
 
 
@@ -422,7 +439,7 @@ def main() -> int:
     parser.add_argument(
         "--replace-store-products",
         action="store_true",
-        help="指定店舗のstore_productsを全消去してRMSの現行商品一覧から再作成する（--execute必須）",
+        help="指定店舗の更新対象を再構築する。停止・削除等の保護行は残す（--execute必須）",
     )
     parser.add_argument("--output", required=True, help="結果JSONの保存先")
     parser.add_argument("--api-interval", type=float, default=DEFAULT_API_INTERVAL_SECONDS)
@@ -478,7 +495,7 @@ def main() -> int:
                 "note": (
                     "RMS検索の反映遅延による誤停止を避けるため、通常同期はDBのみの行を削除しません。"
                     if not args.replace_store_products
-                    else "指定店舗のstore_productsを全消去し、RMS検索結果から再作成します。管理番号+SKUが一致するASINのみ復元します。"
+                    else "指定店舗の更新対象をRMS検索結果から再作成します。停止・削除等の保護行には触れません。"
                 ),
             }
             if args.execute:

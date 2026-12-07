@@ -104,6 +104,17 @@ class ClaimSqlTests(unittest.TestCase):
         self.seed("busy", status="processing", lock_delay="1 hour", error=False)
         self.assertEqual(self.claim("claim_target_asins_by_stats_v2", error_only=False), {"due"})
 
+    def test_warehouse_is_claimed_only_for_enabled_nonstopped_sku(self):
+        for asin, enabled, stop, state in (
+            ("hidden",True,False,"warehouse"),("off",False,False,"warehouse"),
+            ("stopped",True,True,"warehouse"),("deleted",True,False,"rms_deleted"),
+            ("pending-removal",True,False,"delete_pending"),
+        ):
+            self.seed(asin,error=False)
+            self.q.execute("UPDATE store_products SET enabled=%s,force_stop=%s,current_status=%s WHERE asin=%s",
+                           (enabled,stop,state,asin))
+        self.assertEqual(self.claim("_claim_active_listed_store_asins_without_retry",error_only=False), {"hidden"})
+
 
 if __name__ == "__main__":
     unittest.main()

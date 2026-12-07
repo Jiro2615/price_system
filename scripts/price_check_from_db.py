@@ -777,7 +777,7 @@ def _claim_active_listed_store_asins_without_retry(
                   AND (%(store_code)s = '' OR LOWER(st.store_code) = LOWER(%(store_code)s))
                   AND COALESCE(sp.enabled, FALSE) = TRUE
                   AND COALESCE(sp.force_stop, FALSE) = FALSE
-                  AND COALESCE(sp.current_status, '') NOT IN ('', 'delete_pending', 'deleted')
+                  AND COALESCE(sp.current_status, '') NOT IN ('', 'delete_pending', 'deleted', 'rms_deleted')
             )
             AND (
                 (%(system_error_only)s = TRUE
@@ -809,7 +809,7 @@ def _claim_active_listed_store_asins_without_retry(
                                   WHERE z.asin = s.asin
                                     AND COALESCE(z.enabled, FALSE) = TRUE
                                     AND COALESCE(z.force_stop, FALSE) = FALSE
-                                    AND COALESCE(z.current_status, '') NOT IN ('', 'delete_pending', 'deleted')
+                                    AND COALESCE(z.current_status, '') NOT IN ('', 'delete_pending', 'deleted', 'rms_deleted')
                               )
                           )
                       )
@@ -881,7 +881,7 @@ def _claim_next_scheduled_active_listed_store_asins_without_retry(
                   AND (%(store_code)s = '' OR LOWER(st.store_code) = LOWER(%(store_code)s))
                   AND COALESCE(sp.enabled, FALSE) = TRUE
                   AND COALESCE(sp.force_stop, FALSE) = FALSE
-                  AND COALESCE(sp.current_status, '') NOT IN ('', 'delete_pending', 'deleted')
+                  AND COALESCE(sp.current_status, '') NOT IN ('', 'delete_pending', 'deleted', 'rms_deleted')
             )
             AND s.next_check_at > CURRENT_TIMESTAMP
             AND s.status IN ('pending', 'done')
@@ -1157,7 +1157,7 @@ def is_long_zero_stock_for_active_listings(asin: str) -> bool:
         WHERE sp.asin = %s
           AND COALESCE(sp.enabled, FALSE) = TRUE
           AND COALESCE(sp.force_stop, FALSE) = FALSE
-          AND COALESCE(sp.current_status, '') NOT IN ('', 'delete_pending', 'deleted')
+          AND COALESCE(sp.current_status, '') NOT IN ('', 'delete_pending', 'deleted', 'rms_deleted')
     """
     conn = connect_db()
     try:
