@@ -134,13 +134,16 @@ class OfferPriceReadTests(unittest.IsolatedAsyncioTestCase):
 
 
 def offer(price, *, ship='Amazon', condition='新品', delivery='明日お届け', postage='無料',
-          quantity=5, minimum=None, can_add=True):
+          quantity=5, minimum=None, can_add=True, options=None):
     action = Element(attrs={'data-aod-atc-action': '{"offerIndex":1,"maxQty":' + str(quantity) + '}'})
     button = Element(exists=can_add, selectors={'xpath=ancestor::*[@data-aod-atc-action][1]': action})
+    fields = Element()
+    fields.evaluate_all = AsyncMock(return_value=options if options is not None else [
+        dict(price=postage, time=delivery, type='配送', text='')])
     return Element(condition + (f' 最小注文数: {minimum}' if minimum else ''), selectors={
         '#aod-offer-shipsFrom': Element('出荷元 ' + ship),
         LEGACY: Element('￥' + str(price)),
-        '[data-csa-c-delivery-price]': Element(attrs={'data-csa-c-delivery-price': postage, 'data-csa-c-delivery-time': delivery}),
+        checker._AOD_DELIVERY_FIELDS: fields,
         "input[name='submit.addToCart']": button,
         '#aod-offer-soldBy': Element('販売元 Test seller'),
     })
@@ -168,6 +171,30 @@ class FullOfferDecisionTests(unittest.IsolatedAsyncioTestCase):
     async def test_still_checks_all_offers_and_selects_lowest_not_first(self):
         result = await self.inspect([offer(1700), offer(1200), offer(1500)])
         self.assertEqual(result['price'], 1200)
+
+    async def test_guest_hidden_fastest_is_read_from_same_offer_only(self):
+        standard = dict(price='無料', type='配送', time='12月18日 金曜日にお届け', text='無料配送')
+        fast = dict(price='最も早い', type='配送', time='明日 12月10日にお届け', text='または 最も早い配送')
+        slow = '新品 無料配送 12月18日 金曜日にお届け（初回注文特典）'
+        with patch.object(checker, 'calc_diff_days', side_effect=lambda month, day: day - 9):
+            for rows in ([standard, fast], [fast, standard]):
+                result = await self.inspect([offer(649, condition=slow, options=rows)])
+                self.assertEqual(result['delivery'], '最も早い配送 12月10日にお届け')
+            self.assertIsNone(await self.inspect([
+                offer(649, condition=slow, options=[standard]), offer(700, options=[fast])]))
+            for invalid in (
+                dict(fast, price='￥500'), dict(fast, text='最も早い配送（送料500円）'),
+                dict(fast, condition='追加送料 500円'),
+                dict(fast, time='12月10日～18日にお届け'), dict(fast, time='12月10日までに注文'),
+                dict(fast, time=''),
+            ):
+                with self.subTest(invalid=invalid):
+                    self.assertIsNone(await self.inspect([offer(649, condition=slow, options=[standard, invalid])]))
+            with_paid = slow + ' または 最も早い配送 12月10日にお届け（送料500円）'
+            self.assertIsNone(await self.inspect([offer(649, condition=with_paid, options=[standard])]))
+            in_time = dict(standard, time='12月16日にお届け')
+            result = await self.inspect([offer(649, options=[in_time, dict(fast, price='有料')])])
+            self.assertEqual(result['delivery'], in_time['time'])
 
     async def test_shipping_condition_and_stock_checks_are_not_bypassed(self):
         rejected = [offer(100, ship='Shop'), offer(100, condition='中古'),

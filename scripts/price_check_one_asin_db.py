@@ -1138,6 +1138,49 @@ async def get_aod_offer_price(offer) -> int:
     return 0
 
 
+_AOD_DELIVERY_FIELDS = "[data-csa-c-delivery-price], [data-csa-c-delivery-time]"
+_AOD_FEE = re.compile(r"有料|[￥¥]\s*[\d,]+|[\d,]+\s*円")
+_AOD_DELIVERY_SNAPSHOT = """nodes => nodes.map(n => ({
+    price: n.getAttribute('data-csa-c-delivery-price') || '',
+    type: n.getAttribute('data-csa-c-delivery-type') || '',
+    time: n.getAttribute('data-csa-c-delivery-time') || '',
+    condition: n.getAttribute('data-csa-c-delivery-condition') || '',
+    text: (n.textContent || '').trim().slice(0, 320)
+}))"""
+
+
+def aod_delivery_promise(options, offer_text: str) -> str:
+    """Choose a promise within one offer; never infer a free option from a fast date."""
+    free = [opt for opt in options if opt["price"].strip() == "無料"]
+    if not free:
+        return ""
+    regular = free[0]["time"].strip()
+    fastest = [opt for opt in options if "最も早い" in (opt["price"] + opt["type"])
+               or re.match(r"\s*(?:または\s*)?最も早い配送", opt["text"])]
+    if fastest:
+        # Amazon uses the price attribute for the *label* "最も早い" as well.
+        # Such a delivery estimate is not itself proof that express is free.
+        labels = [f"無料配送 {regular}"]
+        for opt in fastest:
+            if (not opt["time"] or opt["price"].strip() not in {"最も早い", "無料", ""}
+                    or _AOD_FEE.search(opt["text"] + " " + opt.get("condition", ""))):
+                continue
+            labels.append(f"最も早い配送 {opt['time']}")
+        # Use only these structured rows: unrelated dates, countdowns or
+        # an explicitly paid express option in the card must not leak back in.
+        return earlier_labelled_delivery(" | ".join(labels)) or regular
+    # A paid structured option without a label must not be reintroduced as
+    # "fastest" by the legacy visible-text fallback.
+    if any(opt["price"].strip() not in {"無料", ""} for opt in options):
+        return regular
+    # Older layouts supply the second promise only in the visible message.
+    for clause in re.findall(r"最も早い配送[^\n|／]{0,100}", offer_text):
+        if _AOD_FEE.search(clause):
+            return regular
+    return (earlier_labelled_delivery(offer_text) or earlier_labelled_delivery(regular)
+            or regular or offer_text)
+
+
 async def read_lowest_amazon_fulfilled_offer(page, quantity: int = 1) -> Optional[dict[str, Any]]:
     """Find the lowest-priced AOD offer Amazon can ship free within one week.
 
@@ -1163,22 +1206,16 @@ async def read_lowest_amazon_fulfilled_offer(page, quantity: int = 1) -> Optiona
             # "6パーセントの割引で￥2,500", so it must be parsed by yen mark
             # rather than by its first number.
             price = await get_aod_offer_price(offer)
-            delivery_node = offer.locator("[data-csa-c-delivery-price]").first
-            delivery_price = await delivery_node.get_attribute("data-csa-c-delivery-price") if await delivery_node.count() else ""
-            delivery_time = await delivery_node.get_attribute("data-csa-c-delivery-time") if await delivery_node.count() else ""
             offer_text = await safe_inner_text(offer)
-            # The first delivery attribute can contain the free option only.
-            # Compare alternatives on this card; keep the original free-postage gate below.
-            delivery_time = (earlier_labelled_delivery(offer_text)
-                             or earlier_labelled_delivery(delivery_time or "") or delivery_time)
+            options = await offer.locator(_AOD_DELIVERY_FIELDS).evaluate_all(_AOD_DELIVERY_SNAPSHOT)
+            delivery_time = aod_delivery_promise(options, offer_text)
             if (
                 # AOD cards can omit the condition label.  As with the Buy
                 # Box, accept an unmarked offer and reject only explicit
                 # used/refurbished conditions.
                 not is_eligible_buybox_condition_text(offer_text)
                 or price <= 0
-                or delivery_price != "無料"
-                or not delivery_within_one_week(delivery_time or offer_text)
+                or not delivery_within_one_week(delivery_time)
             ):
                 continue
 
@@ -1201,7 +1238,7 @@ async def read_lowest_amazon_fulfilled_offer(page, quantity: int = 1) -> Optiona
                 "minimum_order_quantity": minimum_order_quantity,
                 "ships_from": ships_from,
                 "seller": re.sub(r"^販売元\s*", "", seller),
-                "delivery": delivery_time or offer_text,
+                "delivery": delivery_time,
             })
         except Exception:
             continue
