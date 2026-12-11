@@ -21,6 +21,7 @@ import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -199,23 +200,49 @@ def make_selection(args: argparse.Namespace) -> dict[str, Any]:
     return selection
 
 
+def keepa_rate_limit_delay(data: object, retry_after: str, fallback: int) -> int:
+    """Wait through the refill that can make a negative balance positive."""
+    hints = [fallback]
+    if retry_after:
+        try:
+            seconds = float(retry_after)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(retry_after).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError, OSError):
+                seconds = 0
+        if math.isfinite(seconds):
+            hints.append(seconds)
+    state = token_snapshot(data) if isinstance(data, dict) else {}
+    refill = max(0, state.get("refillIn", 0)) / 1000
+    rate = state.get("refillRate", 0)
+    left = state.get("tokensLeft", 1)
+    if rate > 0 and left <= 0:
+        # refillIn covers the first minute-boundary, not the entire deficit.
+        refill = (refill or 60) + 60 * ((-left) // rate)
+    return math.ceil(max(max(hints), refill + 1))
+
+
 def request_json(session: requests.Session, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
-    for attempt in range(4):
+    backoff = 30
+    while True:
         response = session.request(method, url, timeout=45, **kwargs)
         try:
             data = response.json()
         except ValueError:
             data = {"raw_response": response.text[:1000]}
-        if response.status_code == 429 and attempt < 3:
-            wait_seconds = min(max(float(data.get("refillIn") or 5000) / 1000, 2), 30)
+        if response.status_code == 429:
+            wait_seconds = keepa_rate_limit_delay(data, response.headers.get("Retry-After", ""), backoff)
             print(f"KEEPA_PRODUCT_FINDER_WAIT seconds={wait_seconds:g}", flush=True)
+            # This is the managed child; a stop terminates it during sleep too.
             time.sleep(wait_seconds)
+            print("KEEPA_PRODUCT_FINDER_RESUME", flush=True)
+            backoff = min(backoff * 2, 300)
             continue
         if not response.ok:
             detail = data.get("error") or data.get("errorMessage") or data.get("raw_response") or ""
             raise RuntimeError(f"Keepa API rejected request: HTTP {response.status_code} {detail}".strip())
         return data
-    raise RuntimeError("Keepa API rate limit retry exhausted")
 
 
 def batched(values: list[str], size: int) -> Iterable[list[str]]:
@@ -434,31 +461,37 @@ def token_snapshot(payload: dict[str, Any]) -> dict[str, int]:
             value = payload.get(key)
             if value is not None:
                 result[key] = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return result
 
 
-def wait_for_full_scan_budget(tokens: dict[str, int], reserve: int) -> None:
+def wait_for_full_scan_budget(tokens: dict[str, int], reserve: int, progress: dict[str, int] | None = None) -> None:
     """Keep enough room for a 10,000-ASIN query without burning the bucket."""
     left = tokens.get("tokensLeft")
     rate = tokens.get("refillRate")
     if left is None or not rate or rate <= 0:
         return
     required = reserve + FULL_SCAN_MAX_QUERY_COST
+    initial_left = left
+    elapsed = 0
     while left < required:
-        seconds = min(30, max(1, math.ceil((required - left) * 60 / rate)))
+        seconds = min(30, max(1, math.ceil((required - initial_left) * 60 / rate) - elapsed))
         print(
             "KEEPA_FULL_SCAN_WAIT "
             + json.dumps(
-                {"tokens_left": left, "required_tokens": required, "refill_rate": rate, "wait_seconds": seconds},
+                {**(progress or {}), "tokens_left": left, "required_tokens": required,
+                 "refill_rate": rate, "wait_seconds": seconds},
                 ensure_ascii=False,
             ),
             flush=True,
         )
         time.sleep(seconds)
-        left += math.floor(rate * seconds / 60)
+        elapsed += seconds
+        left = initial_left + rate * elapsed // 60
     tokens["tokensLeft"] = left
+    if elapsed:
+        print("KEEPA_PRODUCT_FINDER_RESUME", flush=True)
 
 
 def full_scan_selection(base_selection: dict[str, Any], category_ids: list[int], rank_min: int, rank_max: int) -> dict[str, Any]:
@@ -565,7 +598,10 @@ def filtered_candidate_search(session, api_key, args, base_selection) -> dict[st
 
     def request(selection):
         nonlocal completed_queries
-        wait_for_full_scan_budget(tokens, args.token_reserve)
+        wait_for_full_scan_budget(tokens, args.token_reserve, {
+            "completed_queries": completed_queries, "split_queries": split_queries,
+            "candidate_count": saved_count,
+        })
         payload = request_json(session, "POST", KEEPA_QUERY_ENDPOINT,
                                params={"key": api_key, "domain": 5}, json=selection)
         completed_queries += 1

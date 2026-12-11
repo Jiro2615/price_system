@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 import sys
+from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -20,8 +21,10 @@ TREE = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
 def load():
     names = {"comma_values", "integer_values", "optional_int", "optional_rating", "optional_nonnegative_float",
              "make_selection", "parse_args", "batched", "asin_only_candidates", "token_snapshot",
-             "needs_exact_average_metadata", "metadata_candidates", "filtered_candidate_search", "save_candidates"}
+             "needs_exact_average_metadata", "metadata_candidates", "filtered_candidate_search", "save_candidates",
+             "request_json", "keepa_rate_limit_delay"}
     scope = {"argparse": argparse, "json": json, "math": math, "re": re, "Decimal": Decimal,
+             "time": Mock(), "parsedate_to_datetime": parsedate_to_datetime,
              "ROUND_CEILING": ROUND_CEILING, "ASIN_PATTERN": re.compile(r"[A-Z0-9]{10}"),
              "MAX_CANDIDATE_LIMIT": 10000, "MAX_FILTERED_CANDIDATE_LIMIT": 500000,
              "MAX_FULL_SCAN_CANDIDATE_LIMIT": 1000000, "FULL_SCAN_PAGE_SIZE": 10000,
@@ -38,6 +41,66 @@ def arguments(scope, *options):
 
 
 class FilterContractTests(unittest.TestCase):
+    def test_first_request_retries_same_query_after_repeated_429(self):
+        s = load()
+        limited = Mock(status_code=429, headers={}, ok=False)
+        limited.json.return_value = {"tokensLeft": -86, "refillRate": 20, "refillIn": 56473}
+        good = Mock(status_code=200, ok=True)
+        good.json.return_value = {"asinList": ["B000000001"]}
+        session = Mock()
+        session.request.side_effect = [limited] * 6 + [good]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            result = s["request_json"](session, "POST", "mock", json={"page": 0})
+        self.assertEqual(result, good.json.return_value)
+        self.assertEqual(session.request.call_count, 7)
+        self.assertTrue(all(c == session.request.call_args_list[0] for c in session.request.call_args_list))
+        self.assertEqual(s["time"].sleep.call_args_list[0].args, (298,))
+        self.assertEqual(log.getvalue().count("KEEPA_PRODUCT_FINDER_WAIT "), 6)
+
+    def test_retry_hints_and_stop_during_sleep(self):
+        s = load()
+        delay = s["keepa_rate_limit_delay"]
+        s["time"].time.return_value = 0
+        self.assertEqual(delay({}, "Thu, 01 Jan 1970 00:10:00 GMT", 30), 600)
+        self.assertEqual(delay(None, "120", 30), 120)
+        self.assertEqual(delay({"refillIn":"bad"}, "invalid", 60), 60)
+        session = Mock()
+        session.request.return_value = Mock(status_code=429, headers={})
+        session.request.return_value.json.side_effect = ValueError()
+        session.request.return_value.text = "busy"
+        s["time"].sleep.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            s["request_json"](session, "POST", "mock")
+        session.request.assert_called_once()
+
+    def test_non_429_still_fails_without_retry(self):
+        s = load(); session = Mock()
+        session.request.return_value = Mock(status_code=401, ok=False)
+        session.request.return_value.json.return_value = {"error": "invalid key"}
+        with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+            s["request_json"](session, "POST", "mock")
+        s["time"].sleep.assert_not_called()
+
+    def test_budget_wait_marks_return_to_search_without_sending_a_request(self):
+        fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "wait_for_full_scan_budget")
+        clock = Mock()
+        scope = {"time": clock, "math": math, "json": json, "FULL_SCAN_MAX_QUERY_COST": 110}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(SOURCE), "exec"), scope)
+        tokens = {"tokensLeft": 195, "refillRate": 20}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            scope[fn.name](tokens, 100, {"completed_queries": 2, "split_queries": 2, "candidate_count": 0})
+            scope[fn.name](tokens, 100)  # no additional wait or duplicate resume
+        self.assertEqual([call.args for call in clock.sleep.call_args_list], [(30,), (15,)])
+        self.assertEqual(tokens["tokensLeft"], 210)
+        self.assertEqual(json.loads(output.getvalue().splitlines()[1].partition(" ")[2])["split_queries"], 2)
+        self.assertEqual([s.split()[0] for s in output.getvalue().splitlines()],
+                         ["KEEPA_FULL_SCAN_WAIT", "KEEPA_FULL_SCAN_WAIT", "KEEPA_PRODUCT_FINDER_RESUME"])
+        clock.reset_mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            scope[fn.name]({"tokensLeft":209,"refillRate":1}, 100)
+        self.assertEqual([c.args for c in clock.sleep.call_args_list], [(30,), (30,)])
+
     def test_every_configured_predicate_is_in_the_api_selection(self):
         s = load()
         a = arguments(s, "--root-categories", "52374051", "--include-categories", "111,222",
@@ -100,6 +163,7 @@ class FilterContractTests(unittest.TestCase):
 
     def test_large_limit_partitions_without_losing_any_other_condition(self):
         s = load()
+        budget = s["wait_for_full_scan_budget"] = Mock()
         a = arguments(s, "--candidate-limit", "20000", "--root-categories", "52374051")
         def response(q):
             lo, hi = q["current_SALES_gte"], q["current_SALES_lte"]
@@ -108,6 +172,8 @@ class FilterContractTests(unittest.TestCase):
             first = 1 if lo == 1 else 6001
             return {"totalResults": 6000, "asinList": [f"B{i:09d}" for i in range(first, first + 6000)]}
         result, queries, batches = self.exercise(a, s, response)
+        self.assertEqual(budget.call_args_list[1].args[2],
+                         {"completed_queries": 1, "split_queries": 1, "candidate_count": 0})
         self.assertEqual(result["candidate_count"], 12000)
         self.assertEqual(len(queries), 3)
         for q in queries:
