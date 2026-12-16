@@ -1349,8 +1349,14 @@ async def check_amazon_one(
     page_timeout_ms: int = 60000,
     settle_timeout_ms: int = 1000,
     debug_html: bool = False,
+    *,
+    offer_trace: Optional[dict] = None,
 ) -> dict[str, Any]:
     asin = asin.strip().upper()
+    # Only the price worker opts in. Keep transient text out of the listing
+    # result and never re-read a page after it has switched to another offer.
+    if offer_trace is not None:
+        offer_trace.clear()
 
     result = {
         "asin": asin,
@@ -1464,6 +1470,8 @@ async def check_amazon_one(
                 return result
 
             buy_info = await read_buybox_info(page)
+            if offer_trace is not None:
+                offer_trace.update(buybox=buy_info["in_text"], source="buybox")
 
             if not buy_info["in_text"]:
                 # A product page can omit the BuyBox entirely while still
@@ -1518,6 +1526,9 @@ async def check_amazon_one(
                 merchant_info_text = diagnostics_map.get("#merchant-info", {}).get(
                     "text", ""
                 )
+                if offer_trace is not None:
+                    offer_trace.update(source="fallback", merchant=merchant_info_text,
+                                       availability=availability_text)
                 buybox_text = diagnostics_map.get("#buybox", {}).get("text", "")
                 desktop_buybox_text = diagnostics_map.get("#desktop_buybox", {}).get(
                     "text", ""
@@ -1611,6 +1622,8 @@ async def check_amazon_one(
                 or not is_amazon_fulfilled_offer_text(in_text)
             )
             if needs_offer_fallback:
+                if offer_trace is not None:
+                    offer_trace["tried_all_offers"] = True
                 lowest_offer = await read_lowest_amazon_fulfilled_offer(page)
                 if lowest_offer is not None:
                     result["amazon_price"] = lowest_offer["price"]
@@ -1659,6 +1672,8 @@ async def check_amazon_one(
                 alt_price = await get_alt_price_from_buybox(page)
                 if alt_price > 0:
                     price = alt_price
+                    if offer_trace is not None:
+                        offer_trace["source"] = "buybox_alt"
 
             if price <= 0:
                 result["system_error"] = True

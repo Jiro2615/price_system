@@ -14,7 +14,10 @@ class FakeRadio:
     def first(self):
         return self
 
-    async def get_attribute(self, name: str):
+    async def count(self) -> int:
+        return 1
+
+    async def get_attribute(self, name: str, **_kwargs):
         self.assert_name = name
         return "a-icon-radio-active" if self.active else "a-icon-radio-inactive"
 
@@ -37,7 +40,7 @@ class FakeHeader:
     async def is_visible(self, **_kwargs) -> bool:
         return self.visible
 
-    async def get_attribute(self, name: str):
+    async def get_attribute(self, name: str, **_kwargs):
         if name == "aria-expanded":
             return "true" if self.radio.active else "false"
         raise AssertionError(name)
