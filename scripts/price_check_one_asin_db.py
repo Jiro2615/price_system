@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import builtins
 import importlib.util
+import json
 import re
 import sys
 from datetime import date, datetime
@@ -1968,6 +1969,7 @@ check_amazon_one = check_amazon_one_v3
 
 def save_to_db(data: dict[str, Any]) -> None:
     from amazon_image_observation import record_main_image, record_redirect_observation
+    from amazon_offer_history import record_offer
 
     data = dict(data)
     jan_code = re.sub(r"\D", "", str(data.get("jan_code") or data.get("ean") or ""))
@@ -2029,7 +2031,15 @@ def save_to_db(data: dict[str, Any]) -> None:
 
             record_main_image(cur, data)
             record_redirect_observation(cur, data)
+            recorded = record_offer(cur, data)
         conn.commit()
+        if data.get("offer_observation"):
+            print("PRICE_OFFER " + json.dumps({
+                "asin": data["asin"], "checked_at": data["checked_at"],
+                "price": data["amazon_price"], "business_ng": bool(data.get("business_ng")),
+                "history_saved": recorded, "store_code": data.get("store_code"),
+                **data["offer_observation"],
+            }, ensure_ascii=False, default=str))
 
     finally:
         conn.close()
@@ -2069,9 +2079,22 @@ def _load_shared_amazon_checker():
 # its own DB persistence and target-calculation flow, but uses the same price,
 # stock, gift, and Amazon-fulfilled-offer decision as listing.
 _shared_amazon_checker = _load_shared_amazon_checker()
+
+
 async def check_amazon_one(*args, **kwargs):
+    import inspect
+    from amazon_offer_history import describe_offer
+
+    trace = {}
+    # The two worktrees can be updated independently on a worker PC.
+    if "offer_trace" in inspect.signature(_shared_amazon_checker.check_amazon_one).parameters:
+        kwargs["offer_trace"] = trace
     result = await _shared_amazon_checker.check_amazon_one(*args, **kwargs)
-    return classify_purchase_restriction(result)
+    result = classify_purchase_restriction(result)
+    observation = describe_offer(_shared_amazon_checker, result, trace)
+    if observation:
+        result["offer_observation"] = observation
+    return result
 
 
 create_amazon_page = _shared_amazon_checker.create_amazon_page

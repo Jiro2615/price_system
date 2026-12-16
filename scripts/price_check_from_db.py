@@ -2120,6 +2120,8 @@ async def main() -> int:
                         "RMS在庫・価格の再計算も行いません。"
                     )
                 else:
+                    data["worker_id"] = worker_id
+                    data["store_code"] = args.store_code.strip()
                     save_to_db(data)
                     print("amazon_products save: OK")
 
