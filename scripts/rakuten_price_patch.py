@@ -243,45 +243,51 @@ def fetch_price_targets(
         )
         order_by = "pending_state.pending_since ASC NULLS LAST, s.store_code, sp.id"
 
-    sql = f"""
-        SELECT
-            s.id AS store_id,
-            s.store_code,
-            sp.id AS store_product_id,
-            sp.asin,
-            sp.mall_item_code,
-            COALESCE(NULLIF(sp.sku_code, ''), sp.mall_item_code) AS sku_code,
-            sp.item_name,
-            sp.current_price,
-            sp.target_price,
-            sp.current_stock,
-            sp.target_stock,
-            sp.force_stop,
-            sp.no_price_change,
-            sp.current_status,
-            ap.amazon_price,
-            ap.amazon_point,
-            ap.available_qty,
-            ap.business_ng,
-            ap.system_error,
-            ap.ng_reason,
-            ap.checked_at
-        FROM store_products sp
-        JOIN stores s ON s.id = sp.store_id
-        LEFT JOIN amazon_products ap ON ap.asin = sp.asin
-        {pending_join}
-        WHERE {" AND ".join(where)}
-        ORDER BY {order_by}
-    """
-    # ``0`` means every matching product.  Do not emulate this with a large
-    # arbitrary value: a price-rule change must be able to reach the whole
-    # selected store deterministically.
-    if limit > 0:
-        sql += " LIMIT %s"
-        params.append(limit)
-
+    # Keep the pre-migration CLI usable. Only the DB queue is reprioritized;
+    # a CSV preview must retain the operator's selection and order.
+    extra = ""
     conn = connect_db()
     try:
+        if pending_queue and conn.execute("SELECT to_regclass('public.rakuten_sale_lines')").fetchone()[0]:
+            where.append("sp.first_sale_recalc_at IS NULL")
+            order_by = "sp.first_sale_priority_at ASC NULLS LAST, " + order_by
+            extra = ", CASE WHEN s.first_sale_enabled OR sp.first_sale_version>0 THEN sp.first_sale_version END AS first_sale_version"
+        sql = f"""
+            SELECT
+                s.id AS store_id,
+                s.store_code,
+                sp.id AS store_product_id,
+                sp.asin,
+                sp.mall_item_code,
+                COALESCE(NULLIF(sp.sku_code, ''), sp.mall_item_code) AS sku_code,
+                sp.item_name,
+                sp.current_price,
+                sp.target_price,
+                sp.current_stock,
+                sp.target_stock,
+                sp.force_stop,
+                sp.no_price_change,
+                sp.current_status,
+                ap.amazon_price,
+                ap.amazon_point,
+                ap.available_qty,
+                ap.business_ng,
+                ap.system_error,
+                ap.ng_reason,
+                ap.checked_at{extra}
+            FROM store_products sp
+            JOIN stores s ON s.id = sp.store_id
+            LEFT JOIN amazon_products ap ON ap.asin = sp.asin
+            {pending_join}
+            WHERE {" AND ".join(where)}
+            ORDER BY {order_by}
+        """
+        # ``0`` means every matching product.  Do not emulate this with a large
+        # arbitrary value: a price-rule change must be able to reach the whole
+        # selected store deterministically.
+        if limit > 0:
+            sql += " LIMIT %s"
+            params.append(limit)
         with conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -1235,6 +1241,10 @@ def main() -> int:
                 if legacy_404_recheck_count:
                     print(f"旧404保留を現行確認へ再投入: {legacy_404_recheck_count}件")
             if args.pending_queue:
+                if not dry_run and store_code:
+                    from calc_store_targets import reprice_sales
+                    with retry_conn.transaction():
+                        reprice_sales(retry_conn, store_code)
                 ensure_pending_state_table(retry_conn)
                 refresh_pending_price_queue(retry_conn, store_code)
         finally:
@@ -1325,6 +1335,18 @@ def main() -> int:
                     continue
                 print(f"PRICE_ITEM_LOCK_PROTOCOL {RAKUTEN_PRICE_ITEM_LOCK_PROTOCOL}",flush=True)
                 try:
+                    if row.get("first_sale_version") is not None:
+                        with conn.transaction():
+                            valid = conn.execute("""
+                                SELECT 1 FROM store_products WHERE id=%s AND first_sale_version=%s
+                                  AND first_sale_recalc_at IS NULL AND target_price=%s AND asin=%s
+                                  AND enabled AND NOT COALESCE(force_stop,false) AND NOT COALESCE(no_price_change,false)
+                                  AND COALESCE(current_status,'') NOT IN ('delete_pending','deleted','rms_deleted')
+                            """, (row["store_product_id"],row["first_sale_version"],row["target_price"],row["asin"])).fetchone()
+                        if not valid:
+                            result_summary["skipped_count"] += 1
+                            result_summary["items"].append({"index":index,"status":"target_changed","store_product_id":row["store_product_id"]})
+                            continue
                     validate_price_change(
                         row=row,
                         max_change_rate=args.max_change_rate,

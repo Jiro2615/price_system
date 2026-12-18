@@ -134,7 +134,7 @@ def fetch_target_schema(conn) -> tuple[set[str], set[tuple[str, str]]]:
               AND ((table_name = 'stores' AND column_name = 'max_stock')
                    OR (table_name = 'store_settings' AND column_name = ANY(%s)))
             """,
-            (["store_settings", "rakuten_competitor_price_snapshots", "asin_fixed_price_settings"],
+            (["store_settings", "rakuten_competitor_price_snapshots", "asin_fixed_price_settings", "rakuten_sale_lines"],
              ["rakuten_competitor_price_enabled", "rakuten_competitor_floor_enabled",
               "rakuten_competitor_undercut_enabled", "rakuten_competitor_undercut_yen",
               "rakuten_competitor_min_profit_amount"]),
@@ -277,6 +277,17 @@ def fetch_calc_targets(conn, store_code: str | None = None, asins: list[str] | N
     has_competitor_setting = ("store_settings", "rakuten_competitor_price_enabled") in schema_columns
     has_competitor_snapshots = "rakuten_competitor_price_snapshots" in schema_tables
     has_fixed_price_settings = "asin_fixed_price_settings" in schema_tables
+    first_fields = ""
+    if "rakuten_sale_lines" in schema_tables:
+        first_fields = """,
+            CASE WHEN s.first_sale_enabled AND s.profit_mode='amount'
+                  AND pr.first_profit_amount BETWEEN 0 AND pr.profit_amount
+                  AND NOT COALESCE(sp.no_price_change,false)
+                  AND COALESCE(sp.current_status,'') NOT IN ('delete_pending','deleted','rms_deleted')
+                 THEN CASE WHEN COALESCE((SELECT SUM(l.units) FROM rakuten_sale_lines l
+                          WHERE l.store_id=sp.store_id AND l.asin=sp.asin),0) < s.first_sale_limit
+                       THEN pr.first_profit_amount END END AS first_profit,
+            sp.first_sale_version"""
     competitor_setting_select = (
         "COALESCE(ss.rakuten_competitor_price_enabled, FALSE)"
         if has_competitor_setting
@@ -355,7 +366,7 @@ def fetch_calc_targets(conn, store_code: str | None = None, asins: list[str] | N
             {setting_select('rakuten_competitor_undercut_yen', '0')} AS rakuten_competitor_undercut_yen,
             {setting_select('rakuten_competitor_min_profit_amount', '0')} AS rakuten_competitor_min_profit_amount,
             {target_price_floor_select} AS rakuten_target_price_floor,
-            {fixed_price_select} AS fixed_price
+            {fixed_price_select} AS fixed_price{first_fields}
         FROM store_products sp
         JOIN stores s ON s.id = sp.store_id
         JOIN amazon_products ap ON ap.asin = sp.asin
@@ -450,7 +461,9 @@ def calc_target_for_row(row) -> dict:
         rakuten_competitor_min_profit_amount,
         rakuten_target_price_floor,
         fixed_price,
+        *first_fields,
     ) = row
+    first_profit = None
 
     reason = ""
     target_price: Optional[int] = None
@@ -518,6 +531,8 @@ def calc_target_for_row(row) -> dict:
             rounding_unit = to_int(rule_rounding_unit, to_int(store_rounding_unit, 10)) or 10
             selected_profit_amount = to_int(profit_amount, 0) or 0
             selected_profit_rate = to_float(profit_rate, 0.0)
+            if first_fields and first_fields[0] is not None:
+                first_profit = selected_profit_amount = int(first_fields[0])
 
             base_target_price = calc_price(
                 amazon_price=int(amazon_price),
@@ -553,6 +568,8 @@ def calc_target_for_row(row) -> dict:
             )
             if competitor_reason:
                 reason += f" / {competitor_reason}"
+            if first_profit is not None:
+                reason += f" / first_sale_profit={first_profit}"
 
         target_price, price_floor_applied = apply_rakuten_target_price_floor(
             target_price,
@@ -594,14 +611,38 @@ def calc_target_for_row(row) -> dict:
         "target_stock": int(target_stock or 0),
         "fixed_price": to_int(fixed_price, 0) or None,
         "fixed_price_estimated_profit": fixed_price_estimated_profit,
+        **({"first_sale_target_profit": first_profit, "first_sale_version": first_fields[1]} if first_fields else {}),
         "reason": reason,
     }
 
 
-def update_target_batch(conn, targets: list[dict]) -> set[int]:
+def update_target_batch(conn, targets: list[dict], *, price_only: bool = False) -> set[int]:
     """One round trip per batch; unchanged rows keep their timestamps."""
     if not targets:
         return set()
+    if "first_sale_version" in targets[0]:
+        # Compare the sale generation so a check started before an order
+        # cannot later write back the introductory price. Never restore stock
+        # from an old Amazon snapshot during an order-triggered reprice.
+        stock_set = "" if price_only else "target_stock=i.stock,"
+        stock_changed = "" if price_only else "OR sp.target_stock IS DISTINCT FROM i.stock"
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                UPDATE store_products sp SET target_price=i.price, {stock_set}
+                    first_sale_target_profit=i.profit, first_sale_recalc_at=NULL, updated_at=CURRENT_TIMESTAMP
+                FROM unnest(%s::bigint[],%s::integer[],%s::integer[],%s::integer[],%s::bigint[],%s::text[])
+                    AS i(id,price,stock,profit,generation,asin)
+                WHERE sp.id=i.id AND sp.asin=i.asin
+                  AND sp.first_sale_version=i.generation
+                  AND (sp.first_sale_recalc_at IS NOT NULL OR sp.target_price IS DISTINCT FROM i.price
+                       {stock_changed}
+                       OR sp.first_sale_target_profit IS DISTINCT FROM i.profit)
+                RETURNING sp.id
+            """, tuple([t[key] for t in targets] for key in (
+                "store_product_id","target_price","target_stock","first_sale_target_profit","first_sale_version","asin")))
+            return {row[0] for row in cur.fetchall()}
+    if price_only:
+        raise RuntimeError("first sale pricing schema not installed")
     with conn.cursor() as cur:
         cur.execute("""
             UPDATE store_products AS sp
@@ -617,6 +658,36 @@ def update_target_batch(conn, targets: list[dict]) -> set[int]:
               [t['target_price'] for t in targets],
               [t['target_stock'] for t in targets]))
         return {row[0] for row in cur.fetchall()}
+
+
+def reprice_sales(conn, store_code: str, limit: int = 100) -> int:
+    """Drain changed order lines after import or from the continuous worker.
+
+    The caller owns the transaction. A failed calculation is retried later.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.rakuten_sale_lines')")
+        if not cur.fetchone()[0]:
+            return 0
+        cur.execute("""
+            SELECT sp.id, sp.asin FROM store_products sp JOIN stores s ON s.id=sp.store_id
+            WHERE s.store_code=%s AND sp.first_sale_recalc_at IS NOT NULL AND sp.enabled
+              AND NOT COALESCE(sp.no_price_change,false) AND NOT COALESCE(sp.force_stop,false)
+              AND COALESCE(sp.current_status,'') NOT IN ('delete_pending','deleted','rms_deleted')
+            ORDER BY sp.first_sale_priority_at NULLS LAST,sp.first_sale_recalc_at,sp.id
+            LIMIT %s FOR UPDATE OF sp SKIP LOCKED
+        """, (store_code, limit))
+        pending = dict(cur.fetchall())
+    if not pending:
+        return 0
+    rows = fetch_calc_targets(conn, store_code, list(set(pending.values())))
+    targets = [calc_target_for_row(row) for row in rows if row[0] in pending]
+    changed = update_target_batch(conn, targets, price_only=True)
+    missing = set(pending) - changed
+    if missing:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE store_products SET first_sale_recalc_at=clock_timestamp(),first_sale_priority_at=NULL WHERE id=ANY(%s)", (list(missing),))
+    return len(changed)
 
 
 def recalc_targets(
