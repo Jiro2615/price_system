@@ -179,6 +179,7 @@ class StoreSettings:
     send_inventory_delivery_ids: bool = False
     listing_image_limit: Optional[int] = None
     listing_text_policy_mode: str = "legacy"
+    first_sale_profit: Optional[int] = None
 
 
 @dataclass

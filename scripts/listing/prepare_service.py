@@ -76,10 +76,10 @@ def fetch_keepa_precheck_result_sync(asin: str) -> KeepaProductData:
     return keepa_client.fetch_product(asin, offer_count=None)
 
 
-def load_store_settings(store_code: str, *, amazon_price: int | None = None) -> StoreSettings:
+def load_store_settings(store_code: str, *, amazon_price: int | None = None, asin: str = "") -> StoreSettings:
     from scripts.listing.store_config import get_store_settings
 
-    return get_store_settings(store_code, amazon_price=amazon_price)
+    return get_store_settings(store_code, amazon_price=amazon_price, asin=asin)
 
 
 def load_common_settings(*compatibility_sources: object) -> tuple[ListingCommonSettings, list[str]]:
@@ -453,6 +453,7 @@ def _base_result(
         },
         "store_settings": {
             "store_code": store_settings.store_code,
+            "first_sale_profit": getattr(store_settings, "first_sale_profit", None),
             "listing_text_policy_mode": normalize_listing_text_policy_mode(store_settings.listing_text_policy_mode),
             "max_stock": store_settings.max_stock,
             "normal_delivery_date_id": store_settings.normal_delivery_date_id,
@@ -669,6 +670,7 @@ def prepare_listing(
         store_settings = store_settings_loader(
             request.store_code,
             amazon_price=int(amazon_result.amazon_price),
+            asin=asin,
         )
 
     try:

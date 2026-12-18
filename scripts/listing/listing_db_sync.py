@@ -487,6 +487,11 @@ def sync_listing_result_to_db(request: ListingDbSyncRequest) -> dict[str, Any]:
             store_id = _get_store_id(cur, sync["store_code"])
             _upsert_amazon_product(cur, sync)
             _update_or_insert_store_product(cur, sync, store_id)
+            profit = (sync["dry_run"].get("store_settings") or {}).get("first_sale_profit")
+            if profit is not None:
+                cur.execute("""UPDATE store_products SET first_sale_live_profit=%s
+                    WHERE store_id=%s AND mall_item_code=%s AND asin=%s AND current_price=%s""",
+                    (int(profit),store_id,sync["management_number"],sync["asin"],sync["standard_price"]))
             _persist_main_image(cur, sync, store_id)
             _ensure_uploaded_image_table(cur)
             _record_uploaded_images(cur, sync, store_id)

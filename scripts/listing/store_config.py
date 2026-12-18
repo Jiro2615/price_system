@@ -126,10 +126,24 @@ def _decimal_to_float(value, default: float) -> float:
     return float(value)
 
 
-def get_store_settings(store_code: str, *, amazon_price: int | None = None) -> StoreSettings:
+def get_store_settings(store_code: str, *, amazon_price: int | None = None, asin: str = "") -> StoreSettings:
+    first_profit = None
     with connect_db() as conn, conn.cursor() as cur:
+        extra = ""
+        extra_params = ()
+        if asin and amazon_price:
+            cur.execute("SELECT to_regclass('public.rakuten_sale_lines')")
+            if cur.fetchone()[0]:
+                extra = """, CASE WHEN s.first_sale_enabled AND s.profit_mode='amount'
+                       AND s.price_modify_enabled AND pr.first_profit_amount BETWEEN 0 AND pr.profit_amount
+                       AND NOT EXISTS (SELECT 1 FROM asin_fixed_price_settings f
+                           WHERE f.store_id=s.id AND f.asin=%s AND f.enabled)
+                       AND COALESCE((SELECT SUM(units) FROM rakuten_sale_lines
+                           WHERE store_id=s.id AND asin=%s),0) < s.first_sale_limit
+                       THEN pr.first_profit_amount END"""
+                extra_params = (asin, asin)
         cur.execute(
-            """
+            f"""
             SELECT
                 s.id,
                 s.store_code,
@@ -149,7 +163,7 @@ def get_store_settings(store_code: str, *, amazon_price: int | None = None) -> S
                     WHEN COALESCE(ss.order_fulfillment_settings_json->>'rakuten_target_price_floor', '') ~ '^[0-9]+$'
                     THEN (ss.order_fulfillment_settings_json->>'rakuten_target_price_floor')::integer
                     ELSE NULL
-                END AS rakuten_target_price_floor
+                END AS rakuten_target_price_floor{extra}
             FROM stores s
             LEFT JOIN store_settings ss ON ss.store_id = s.id
             LEFT JOIN LATERAL (
@@ -169,9 +183,11 @@ def get_store_settings(store_code: str, *, amazon_price: int | None = None) -> S
             ) pr ON TRUE
             WHERE s.store_code = %s
             """,
-            (amazon_price, amazon_price, amazon_price, store_code),
+            (*extra_params, amazon_price, amazon_price, amazon_price, store_code),
         )
         row = cur.fetchone()
+        if row and extra:
+            first_profit, row = row[-1], row[:-1]
 
     if row is None:
         raise RuntimeError(f"store not found: {store_code}")
@@ -205,7 +221,10 @@ def get_store_settings(store_code: str, *, amazon_price: int | None = None) -> S
     effective_fixed_cost = int(rule_fixed_cost if rule_fixed_cost is not None else (fixed_cost or 0))
     effective_rounding_unit = int(rule_rounding_unit if rule_rounding_unit is not None else (rounding_unit or 1))
     effective_profit_rate = float(profit_rate or 0.0)
-    effective_profit_amount = int(profit_amount or 0)
+    effective_mode = _get_env(store_code, "PROFIT_MODE", str(profit_mode or "amount"))
+    if effective_mode != "amount":
+        first_profit = None
+    effective_profit_amount = int(first_profit if first_profit is not None else profit_amount or 0)
     ship_from_ids = _to_list(_get_env(store_code, "SHIP_FROM_IDS", "1"))
     if not ship_from_ids:
         raise RuntimeError(f"ship_from_ids is empty: store_code={store_code}")
@@ -218,7 +237,8 @@ def get_store_settings(store_code: str, *, amazon_price: int | None = None) -> S
         max_stock=int(max_stock),
         fee_rate=effective_fee_rate,
         use_amazon_point=_to_bool(_get_env(store_code, "USE_AMAZON_POINT", ""), bool(use_amazon_point)),
-        profit_mode=_get_env(store_code, "PROFIT_MODE", str(profit_mode or "amount")),
+        profit_mode=effective_mode,
+        first_sale_profit=first_profit,
         profit_rate=effective_profit_rate,
         profit_amount=effective_profit_amount,
         fixed_cost=effective_fixed_cost,
