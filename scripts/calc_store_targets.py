@@ -3,6 +3,7 @@ import math
 from typing import Optional
 
 from db_config import connect_db
+from price_trial import TRIAL_FIELD, margin
 
 
 def ceil_to_unit(value: int, unit: int) -> int:
@@ -126,7 +127,7 @@ def fetch_target_schema(conn) -> tuple[set[str], set[tuple[str, str]]]:
             """
             SELECT 'table' AS kind, table_name, NULL::text AS column_name
             FROM information_schema.tables
-            WHERE table_schema = 'public' AND table_name = ANY(%s)
+            WHERE table_schema = 'public' AND (table_name = ANY(%s) OR table_name='price_trials')
             UNION ALL
             SELECT 'column' AS kind, table_name, column_name
             FROM information_schema.columns
@@ -288,6 +289,8 @@ def fetch_calc_targets(conn, store_code: str | None = None, asins: list[str] | N
                           WHERE l.store_id=sp.store_id AND l.asin=sp.asin),0) < s.first_sale_limit
                        THEN pr.first_profit_amount END END AS first_profit,
             sp.first_sale_version"""
+        if "price_trials" in schema_tables:
+            first_fields += TRIAL_FIELD
     competitor_setting_select = (
         "COALESCE(ss.rakuten_competitor_price_enabled, FALSE)"
         if has_competitor_setting
@@ -464,6 +467,7 @@ def calc_target_for_row(row) -> dict:
         *first_fields,
     ) = row
     first_profit = None
+    trial_profit = None
 
     reason = ""
     target_price: Optional[int] = None
@@ -533,6 +537,10 @@ def calc_target_for_row(row) -> dict:
             selected_profit_rate = to_float(profit_rate, 0.0)
             if first_fields and first_fields[0] is not None:
                 first_profit = selected_profit_amount = int(first_fields[0])
+            trial = first_fields[2] if len(first_fields) > 2 else None
+            if trial and trial.get("rule") and profit_mode == "amount":
+                trial_profit = selected_profit_amount = margin(trial)
+                first_profit = None
 
             base_target_price = calc_price(
                 amazon_price=int(amazon_price),
@@ -552,7 +560,8 @@ def calc_target_for_row(row) -> dict:
                 competitor_undercut_yen=to_int(rakuten_competitor_undercut_yen, 0) or 0,
                 competitor_floor_enabled=bool(rakuten_competitor_floor_enabled),
                 competitor_undercut_enabled=bool(rakuten_competitor_undercut_enabled),
-                competitor_min_profit_amount=to_int(rakuten_competitor_min_profit_amount, 0) or 0,
+                competitor_min_profit_amount=max(to_int(rakuten_competitor_min_profit_amount, 0) or 0,
+                                                 trial["rule"]["floor"] if trial_profit is not None else 0),
                 amazon_price=int(amazon_price),
                 amazon_point=int(amazon_point or 0),
                 use_amazon_point=bool(use_amazon_point),
@@ -570,6 +579,8 @@ def calc_target_for_row(row) -> dict:
                 reason += f" / {competitor_reason}"
             if first_profit is not None:
                 reason += f" / first_sale_profit={first_profit}"
+            if trial_profit is not None:
+                reason += f" / trial_B_profit={trial_profit}"
 
         target_price, price_floor_applied = apply_rakuten_target_price_floor(
             target_price,
@@ -612,6 +623,7 @@ def calc_target_for_row(row) -> dict:
         "fixed_price": to_int(fixed_price, 0) or None,
         "fixed_price_estimated_profit": fixed_price_estimated_profit,
         **({"first_sale_target_profit": first_profit, "first_sale_version": first_fields[1]} if first_fields else {}),
+        **({"trial_target_profit": trial_profit} if len(first_fields)>2 else {}),
         "reason": reason,
     }
 
@@ -626,20 +638,25 @@ def update_target_batch(conn, targets: list[dict], *, price_only: bool = False) 
         # from an old Amazon snapshot during an order-triggered reprice.
         stock_set = "" if price_only else "target_stock=i.stock,"
         stock_changed = "" if price_only else "OR sp.target_stock IS DISTINCT FROM i.stock"
+        trial = "trial_target_profit" in targets[0]
+        trial_set = "trial_target_profit=i.trial," if trial else ""
+        trial_changed = "OR sp.trial_target_profit IS DISTINCT FROM i.trial" if trial else ""
+        keys = ("store_product_id","target_price","target_stock","first_sale_target_profit","first_sale_version","asin")
+        if trial:
+            keys += ("trial_target_profit",)
         with conn.cursor() as cur:
             cur.execute(f"""
-                UPDATE store_products sp SET target_price=i.price, {stock_set}
+                UPDATE store_products sp SET target_price=i.price, {stock_set} {trial_set}
                     first_sale_target_profit=i.profit, first_sale_recalc_at=NULL, updated_at=CURRENT_TIMESTAMP
-                FROM unnest(%s::bigint[],%s::integer[],%s::integer[],%s::integer[],%s::bigint[],%s::text[])
-                    AS i(id,price,stock,profit,generation,asin)
+                FROM unnest(%s::bigint[],%s::integer[],%s::integer[],%s::integer[],%s::bigint[],%s::text[]{",%s::integer[]" if trial else ""})
+                    AS i(id,price,stock,profit,generation,asin{",trial" if trial else ""})
                 WHERE sp.id=i.id AND sp.asin=i.asin
                   AND sp.first_sale_version=i.generation
                   AND (sp.first_sale_recalc_at IS NOT NULL OR sp.target_price IS DISTINCT FROM i.price
-                       {stock_changed}
+                       {stock_changed} {trial_changed}
                        OR sp.first_sale_target_profit IS DISTINCT FROM i.profit)
                 RETURNING sp.id
-            """, tuple([t[key] for t in targets] for key in (
-                "store_product_id","target_price","target_stock","first_sale_target_profit","first_sale_version","asin")))
+            """, tuple([t[key] for t in targets] for key in keys))
             return {row[0] for row in cur.fetchall()}
     if price_only:
         raise RuntimeError("first sale pricing schema not installed")
@@ -666,9 +683,12 @@ def reprice_sales(conn, store_code: str, limit: int = 100) -> int:
     The caller owns the transaction. A failed calculation is retried later.
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('public.rakuten_sale_lines')")
-        if not cur.fetchone()[0]:
+        cur.execute("SELECT to_regclass('public.rakuten_sale_lines'),to_regclass('public.price_trials')")
+        sales, trial = cur.fetchone()
+        if not sales:
             return 0
+        if trial:
+            cur.execute("SELECT close_price_trial(%s)", (store_code,))
         cur.execute("""
             SELECT sp.id, sp.asin FROM store_products sp JOIN stores s ON s.id=sp.store_id
             WHERE s.store_code=%s AND sp.first_sale_recalc_at IS NOT NULL AND sp.enabled
