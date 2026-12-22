@@ -22,6 +22,7 @@ CUSTOMIZATION_OPTION_DELIVERY_PREFERENCE_VALUES = (
 CUSTOMIZATION_OPTION_DELIVERY_NOTICE = (
     "【配送指示に関するご注意】ご指定いただいても、配送状況や配送先の環境により、"
     "必ずしもご希望の配送方法でお届けできるとは限りません。最終的な配送方法は配送員の判断により変更となる場合があります。"
+    "配達日時のご指定は承っておりません。"
 )
 
 REPRESENTATIVE_COLOR_ALLOWED_VALUES = {
